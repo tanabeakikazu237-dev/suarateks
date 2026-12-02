@@ -870,7 +870,7 @@
             }
 
             var response = null;
-            var maxAttempts = 3;
+            var maxAttempts = 5;
             for (var attempt = 1; attempt <= maxAttempts; attempt++) {
                 try {
                     response = await fetch(url, {
@@ -880,13 +880,13 @@
                     });
 
                     if (response.status === 429 || response.status === 503) {
-                        await sleep(attempt * 4000);
+                        await sleep(attempt * 5000);
                         continue;
                     }
                     break;
                 } catch (netErr) {
                     if (attempt === maxAttempts) break;
-                    await sleep(2000);
+                    await sleep(2500);
                 }
             }
 
@@ -1063,101 +1063,173 @@
                     var cleanFileName = formatOutputFileName(file.name);
                     resetActiveSessionState(cleanFileName);
 
-                    if (progressLabel) progressLabel.innerHTML = '<i class="fa-solid fa-align-left text-amber-500"></i> <span>意味のまとまり（チャンク）に分割・翻訳中...</span>';
-                    if (progressBar) progressBar.style.width = '10%';
-                    if (progressPercent) progressPercent.textContent = '10%';
+                    var formattedBlocks = [];
 
-                    // 長文テキストが1回の出力上限(8192トークン)で途中省略されるのを防ぐため、約1,800文字ごとに事前分割
-                    var textSegments = [];
-                    var maxSegmentChars = 1800;
-                    var remainingText = rawText.trim();
-                    while (remainingText.length > 0) {
-                        if (remainingText.length <= maxSegmentChars) {
-                            textSegments.push(remainingText);
-                            break;
-                        }
-                        var splitPos = remainingText.lastIndexOf('.', maxSegmentChars);
-                        if (splitPos < maxSegmentChars * 0.5) splitPos = remainingText.lastIndexOf('?', maxSegmentChars);
-                        if (splitPos < maxSegmentChars * 0.5) splitPos = remainingText.lastIndexOf('!', maxSegmentChars);
-                        if (splitPos < maxSegmentChars * 0.5) splitPos = remainingText.lastIndexOf(' ', maxSegmentChars);
-                        if (splitPos <= 0) splitPos = maxSegmentChars;
-                        else splitPos += 1;
+                    if (parsedJson.blocks && Array.isArray(parsedJson.blocks) && parsedJson.blocks.length > 0) {
+                        // blocks配列からindonesianのみを抽出し、文末記号や適切な長さで事前結合（第1段階API呼び出しをゼロ化）
+                        var mergedRawBlocks = [];
+                        var accIndo = '';
+                        var accJap = '';
 
-                        textSegments.push(remainingText.substring(0, splitPos).trim());
-                        remainingText = remainingText.substring(splitPos).trim();
-                    }
+                        for (var bIdx = 0; bIdx < parsedJson.blocks.length; bIdx++) {
+                            var srcBlock = parsedJson.blocks[bIdx];
+                            var partIndo = String(srcBlock.indonesian || '').trim();
+                            if (!partIndo) continue;
 
-                    var chunkedBlocks = [];
-                    for (var sIdx = 0; sIdx < textSegments.length; sIdx++) {
-                        var segPct = Math.floor(10 + ((sIdx / textSegments.length) * 20));
-                        if (progressLabel) progressLabel.innerHTML = '<i class="fa-solid fa-align-left text-amber-500"></i> <span>意味のまとまりに分割・翻訳中 (' + (sIdx + 1) + '/' + textSegments.length + ')...</span>';
-                        if (progressBar) progressBar.style.width = segPct + '%';
-                        if (progressPercent) progressPercent.textContent = segPct + '%';
-
-                        var chunkingPrompt = 'You are an expert Indonesian-Japanese translator and linguist.\n' +
-                                             'I have a raw Indonesian transcript from an ASR tool (like Whisper). It might lack proper punctuation or sentence boundaries.\n' +
-                                             'Please reconstruct the text into meaningful sentence blocks (or logical chunks based on context) and provide the corresponding Japanese translation for each block.\n\n' +
-                                             'Input Text:\n' + textSegments[sIdx];
-                        
-                        var payload = {
-                            contents: [{ parts: [{ text: chunkingPrompt }] }],
-                            generationConfig: {
-                                responseMimeType: "application/json",
-                                responseSchema: {
-                                    type: "OBJECT",
-                                    properties: {
-                                        blocks: {
-                                            type: "ARRAY",
-                                            items: {
-                                                type: "OBJECT",
-                                                properties: {
-                                                    indonesian: { type: "STRING" },
-                                                    japanese: { type: "STRING" }
-                                                },
-                                                required: ["indonesian", "japanese"]
-                                            }
-                                        }
-                                    },
-                                    required: ["blocks"]
-                                },
-                                maxOutputTokens: 8192
+                            var partJap = String(srcBlock.japanese || '').trim();
+                            if (partJap === '（テキストインポートデータ・要文法解剖）' || partJap === '解析中...') {
+                                partJap = '';
                             }
-                        };
 
-                        var resData = await fetchGeminiApi(apiKey, payload, false);
-                        var resultText = extractGeminiText(resData);
-                        var parsedRes = safeParseTruncatedJson(resultText);
+                            accIndo = accIndo ? (accIndo + ' ' + partIndo) : partIndo;
+                            if (partJap) {
+                                accJap = accJap ? (accJap + ' ' + partJap) : partJap;
+                            }
 
-                        if (parsedRes && Array.isArray(parsedRes.blocks)) {
-                            chunkedBlocks = chunkedBlocks.concat(parsedRes.blocks);
+                            var endsWithSentencePunct = /[.!?。！？]["'”’」』）)]*$/.test(accIndo);
+                            if (endsWithSentencePunct || accIndo.length >= 160 || bIdx === parsedJson.blocks.length - 1) {
+                                mergedRawBlocks.push({
+                                    indonesian: accIndo.trim(),
+                                    japanese: accJap.trim()
+                                });
+                                accIndo = '';
+                                accJap = '';
+                            }
                         }
-                        if (sIdx < textSegments.length - 1) await sleep(500);
+
+                        if (accIndo.trim()) {
+                            mergedRawBlocks.push({
+                                indonesian: accIndo.trim(),
+                                japanese: accJap.trim()
+                            });
+                        }
+
+                        if (mergedRawBlocks.length === 0) {
+                            throw new Error('blocksから有効なインドネシア語テキストを抽出できませんでした');
+                        }
+
+                        formattedBlocks = mergedRawBlocks.map(function(b, idx) {
+                            return {
+                                id: 'block-' + Date.now() + '-' + idx,
+                                blockIndex: idx,
+                                speaker: 'Speaker',
+                                indonesian: b.indonesian,
+                                japanese: b.japanese,
+                                grammarExplanation: '解析中...'
+                            };
+                        });
+
+                        if (progressLabel) progressLabel.innerHTML = '<i class="fa-solid fa-bolt text-emerald-500"></i> <span>事前結合完了 (' + formattedBlocks.length + '文節) - 直接解析へ移行...</span>';
+                        if (progressBar) progressBar.style.width = '15%';
+                        if (progressPercent) progressPercent.textContent = '15%';
+                    } else {
+                        if (progressLabel) progressLabel.innerHTML = '<i class="fa-solid fa-align-left text-amber-500"></i> <span>意味のまとまり（チャンク）に分割・翻訳中...</span>';
+                        if (progressBar) progressBar.style.width = '10%';
+                        if (progressPercent) progressPercent.textContent = '10%';
+
+                        // 長文テキストが1回の出力上限(8192トークン)で途中省略されるのを防ぐため、約900文字ごとに事前分割
+                        var textSegments = [];
+                        var maxSegmentChars = 900;
+                        var remainingText = rawText.trim();
+                        while (remainingText.length > 0) {
+                            if (remainingText.length <= maxSegmentChars) {
+                                textSegments.push(remainingText);
+                                break;
+                            }
+                            var splitPos = remainingText.lastIndexOf('.', maxSegmentChars);
+                            if (splitPos < maxSegmentChars * 0.5) splitPos = remainingText.lastIndexOf('?', maxSegmentChars);
+                            if (splitPos < maxSegmentChars * 0.5) splitPos = remainingText.lastIndexOf('!', maxSegmentChars);
+                            if (splitPos < maxSegmentChars * 0.5) splitPos = remainingText.lastIndexOf(' ', maxSegmentChars);
+                            if (splitPos <= 0) splitPos = maxSegmentChars;
+                            else splitPos += 1;
+
+                            textSegments.push(remainingText.substring(0, splitPos).trim());
+                            remainingText = remainingText.substring(splitPos).trim();
+                        }
+
+                        var chunkedBlocks = [];
+                        for (var sIdx = 0; sIdx < textSegments.length; sIdx++) {
+                            var segPct = Math.floor(10 + ((sIdx / textSegments.length) * 20));
+                            if (progressLabel) progressLabel.innerHTML = '<i class="fa-solid fa-align-left text-amber-500"></i> <span>意味のまとまりに分割・翻訳中 (' + (sIdx + 1) + '/' + textSegments.length + ')...</span>';
+                            if (progressBar) progressBar.style.width = segPct + '%';
+                            if (progressPercent) progressPercent.textContent = segPct + '%';
+
+                            var chunkingPrompt = 'You are an expert Indonesian-Japanese translator and linguist.\n' +
+                                                 'I have a raw Indonesian transcript from an ASR tool (like Whisper). It might lack proper punctuation or sentence boundaries.\n' +
+                                                 'Please reconstruct the text into meaningful sentence blocks (or logical chunks based on context) and provide the corresponding Japanese translation for each block.\n\n' +
+                                                 'Input Text:\n' + textSegments[sIdx];
+                            
+                            var payload = {
+                                contents: [{ parts: [{ text: chunkingPrompt }] }],
+                                generationConfig: {
+                                    responseMimeType: "application/json",
+                                    responseSchema: {
+                                        type: "OBJECT",
+                                        properties: {
+                                            blocks: {
+                                                type: "ARRAY",
+                                                items: {
+                                                    type: "OBJECT",
+                                                    properties: {
+                                                        indonesian: { type: "STRING" },
+                                                        japanese: { type: "STRING" }
+                                                    },
+                                                    required: ["indonesian", "japanese"]
+                                                }
+                                            }
+                                        },
+                                        required: ["blocks"]
+                                    },
+                                    maxOutputTokens: 8192
+                                }
+                            };
+
+                            try {
+                                var resData = await fetchGeminiApi(apiKey, payload, false);
+                                var resultText = extractGeminiText(resData);
+                                var parsedRes = safeParseTruncatedJson(resultText);
+
+                                if (parsedRes && Array.isArray(parsedRes.blocks)) {
+                                    chunkedBlocks = chunkedBlocks.concat(parsedRes.blocks);
+                                }
+                            } catch (segErr) {
+                                console.warn('Segment chunking fallback:', segErr);
+                                chunkedBlocks.push({
+                                    indonesian: textSegments[sIdx],
+                                    japanese: ''
+                                });
+                            }
+                            if (sIdx < textSegments.length - 1) await sleep(600);
+                        }
+
+                        if (!Array.isArray(chunkedBlocks) || chunkedBlocks.length === 0) throw new Error('テキストのチャンク分割・再構築に失敗しました');
+
+                        formattedBlocks = chunkedBlocks.map(function(b, idx) {
+                            return {
+                                id: 'block-' + Date.now() + '-' + idx,
+                                blockIndex: idx,
+                                speaker: 'Speaker',
+                                indonesian: b.indonesian || '',
+                                japanese: b.japanese || '',
+                                grammarExplanation: '解析中...'
+                            };
+                        });
                     }
-
-                    if (!Array.isArray(chunkedBlocks) || chunkedBlocks.length === 0) throw new Error('テキストのチャンク分割・再構築に失敗しました');
-
-                    var formattedBlocks = chunkedBlocks.map(function(b, idx) {
-                        return {
-                            id: 'block-' + Date.now() + '-' + idx,
-                            blockIndex: idx,
-                            speaker: 'Speaker',
-                            indonesian: b.indonesian || '',
-                            japanese: b.japanese || '',
-                            grammarExplanation: '解析中...'
-                        };
-                    });
 
                     window.transcriptBlocks = formattedBlocks;
                     renderTranscriptContainer();
 
                     if (window.innerWidth < 768) switchMobileTab('transcript');
 
+                    var startPct = (parsedJson.blocks && Array.isArray(parsedJson.blocks)) ? 15 : 30;
+                    var remainWeight = (100 - startPct) / 100;
+
                     var finalRes = await reanalyzeBlocksCore(
                         window.transcriptBlocks,
                         apiKey,
                         cleanFileName,
                         function(chunkIdx, totalChunks, currentPct, label) {
-                            var mappedPct = Math.floor(30 + (currentPct * 0.7));
+                            var mappedPct = Math.floor(startPct + (currentPct * remainWeight));
                             if (progressLabel) progressLabel.innerHTML = '<i class="fa-solid fa-brain text-blue-500"></i> <span class="truncate">【文法・単語解析】' + chunkIdx + '/' + totalChunks + '</span>';
                             if (progressBar) progressBar.style.width = mappedPct + '%';
                             if (progressPercent) progressPercent.textContent = mappedPct + '%';
@@ -1210,10 +1282,10 @@
                     return w.length >= 2 && !INDO_STOP_WORDS.has(w);
                 }).length;
 
-                var baseOverhead = 130;
-                var wordAnalysisCost = (wordCount * 35) + (contentWordCount * 45);
-                var explanationCost = Math.ceil((indoText.length + japText.length) * 1.5);
-                var estimatedTokens = Math.ceil((baseOverhead + wordAnalysisCost + explanationCost) * 1.2);
+                var baseOverhead = 90;
+                var wordAnalysisCost = (wordCount * 22) + (contentWordCount * 30);
+                var explanationCost = Math.ceil((indoText.length + (japText.length || indoText.length)) * 1.1);
+                var estimatedTokens = Math.ceil((baseOverhead + wordAnalysisCost + explanationCost) * 1.15);
 
                 return Object.assign({}, block, {
                     _estimatedOutputTokens: estimatedTokens
@@ -1222,8 +1294,8 @@
         }
 
         function createDynamicChunks(weightedBlocks) {
-            var MAX_SAFE_OUTPUT_TOKENS = 4800;
-            var MAX_BLOCKS_PER_CHUNK = 10;
+            var MAX_SAFE_OUTPUT_TOKENS = 4200;
+            var MAX_BLOCKS_PER_CHUNK = 12;
 
             var chunks = [];
             var currentChunk = [];
@@ -1231,7 +1303,7 @@
 
             for (var i = 0; i < weightedBlocks.length; i++) {
                 var block = weightedBlocks[i];
-                var blockTokens = block._estimatedOutputTokens || 500;
+                var blockTokens = block._estimatedOutputTokens || 400;
 
                 if (currentChunk.length > 0 &&
                    (currentTokens + blockTokens > MAX_SAFE_OUTPUT_TOKENS || currentChunk.length >= MAX_BLOCKS_PER_CHUNK)) {
@@ -1272,7 +1344,8 @@
                 if (onProgress) onProgress(cIdx + 1, totalChunks, currentPct, fileNameLabel);
 
                 var inputChunkText = chunkBlocks.map(function(b) {
-                    return '[BLOCK_ID:' + b.blockIndex + '] ' + b.indonesian + '\n(JP: ' + b.japanese + ')';
+                    var jpLine = b.japanese ? ('\n(JP: ' + b.japanese + ')') : '\n(JP: 要翻訳)';
+                    return '[BLOCK_ID:' + b.blockIndex + '] ' + b.indonesian + jpLine;
                 }).join('\n\n');
 
                 var chunkWords = new Set();
@@ -1287,19 +1360,15 @@
 
                 var wordListStr = Array.from(chunkWords).join(', ');
 
-                var combinedPrompt = 'You are a master Indonesian linguist and language instructor for Japanese native speakers.\n' +
-'CRITICAL INSTRUCTION: Analyze EACH AND EVERY given text block from index ' + chunkBlocks[0].blockIndex + ' to ' + chunkBlocks[chunkBlocks.length - 1].blockIndex + ' WITHOUT EXCEPTIONS OR SHORTCUTS.\n\n' +
-'For EACH block, you MUST generate all 4 detailed sections in Japanese using these EXACT headings:\n' +
-'【語句対比】Strict 1-to-1 word/phrase level alignment.\n' +
-'【構文構造】Detailed SVO structure and modifier relationships.\n' +
-'【接辞解剖】Extract root word (Kata Dasar) and dissect affixes (me-, ber-, di-, -kan, -i, etc.).\n' +
-'【解説・ニュアンス】Explain natural spoken usage and cultural nuance.\n\n' +
-'STRICT RULES:\n' +
-'1. DO NOT combine multiple blocks into one.\n' +
-'2. DO NOT skip any block index.\n' +
-'3. DO NOT use generic template or short answers.\n\n' +
-'VOCABULARY INSTRUCTION:\n' +
-'From target words list: "' + wordListStr + '", select important vocabulary and return indonesian, baseForm, Japanese translation, pos (noun/verb/adjective/adverb/other), context sentence, and isKeyWord (boolean).\n\n' +
+                var combinedPrompt = 'You are an expert Indonesian linguist for Japanese learners.\n' +
+'CRITICAL: Process EVERY block from index ' + chunkBlocks[0].blockIndex + ' to ' + chunkBlocks[chunkBlocks.length - 1].blockIndex + ' without skipping or merging.\n\n' +
+'1. TRANSLATION (japanese): Provide accurate, natural Japanese translation for each block (especially if marked 要翻訳).\n' +
+'2. CONCISE GRAMMAR (grammarExplanation): Write concise, high-density bullet points in Japanese using these EXACT 4 headings (keep each section brief, 1-2 lines max, no redundant filler):\n' +
+'【語句対比】Key word/phrase pairs (=)\n' +
+'【構文構造】Core SVO/clause pattern\n' +
+'【接辞解剖】Affixed words -> root (Kata Dasar) + affix meaning (write "なし" if none)\n' +
+'【解説・ニュアンス】Essential usage/nuance in 1 short sentence\n\n' +
+'3. VOCABULARY (vocab): From "' + wordListStr + '", extract key learning words (skip trivial words) with indonesian, baseForm, japanese, pos (noun/verb/adjective/adverb/other), context, and isKeyWord.\n\n' +
 'INPUT BLOCKS:\n' + inputChunkText;
 
                 var chunkPayload = {
@@ -1315,9 +1384,10 @@
                                         type: "OBJECT",
                                         properties: {
                                             blockIndex: { type: "INTEGER" },
+                                            japanese: { type: "STRING" },
                                             grammarExplanation: { type: "STRING" }
                                         },
-                                        required: ["blockIndex", "grammarExplanation"]
+                                        required: ["blockIndex", "japanese", "grammarExplanation"]
                                     }
                                 },
                                 vocab: {
@@ -1351,31 +1421,12 @@
                         chunkParsed.grammar.forEach(function(gItem, gIdx) {
                             var bIdx = (gItem.blockIndex !== undefined && gItem.blockIndex !== null) ? Number(gItem.blockIndex) : (chunkBlocks[0].blockIndex + gIdx);
                             var targetBlock = blocks.find(function(b) { return b.blockIndex === bIdx; }) || chunkBlocks[gIdx];
-                            if (targetBlock && gItem.grammarExplanation) {
-                                targetBlock.grammarExplanation = String(gItem.grammarExplanation).trim();
-                            }
-                        });
-                    }
-
-                    if (chunkParsed.vocab && Array.isArray(chunkParsed.vocab)) {
-                        chunkParsed.vocab.forEach(function(v) {
-                            var wordForm = (v.indonesian || '').trim();
-                            var base = (v.baseForm || wordForm).trim();
-                            var key = base.toLowerCase();
-                            var japMeaning = (v.japanese || '').trim();
-
-                            if (wordForm && key) {
-                                if (!accumulatedVocabMap.has(key)) {
-                                    accumulatedVocabMap.set(key, {
-                                        id: 'vocab-' + Date.now() + '-' + accumulatedVocabMap.size,
-                                        indonesian: wordForm,
-                                        baseForm: base,
-                                        japanese: japMeaning || '（意味取得）',
-                                        pos: ['noun', 'verb', 'adjective', 'adverb', 'other'].includes(v.pos) ? v.pos : 'other',
-                                        context: v.context || '',
-                                        isKeyWord: Boolean(v.isKeyWord),
-                                        mastered: false
-                                    });
+                            if (targetBlock) {
+                                if (gItem.japanese && (!targetBlock.japanese || targetBlock.japanese === '要翻訳')) {
+                                    targetBlock.japanese = String(gItem.japanese).trim();
+                                }
+                                if (gItem.grammarExplanation) {
+                                    targetBlock.grammarExplanation = String(gItem.grammarExplanation).trim();
                                 }
                             }
                         });
