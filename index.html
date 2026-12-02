@@ -146,7 +146,6 @@
             <div id="playerCard" class="bg-white dark:bg-slate-800 p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm space-y-2 shrink-0">
                 <h3 class="font-extrabold text-xs text-slate-700 dark:text-slate-200 flex items-center justify-between">
                     <span class="flex items-center gap-1.5"><i class="fa-solid fa-file-code text-blue-500"></i> テキスト解析入力</span>
-                    <span class="text-[9px] text-emerald-600 font-bold"><i class="fa-solid fa-bolt"></i> トークン節約モード</span>
                 </h3>
                 
                 <label class="w-full py-3 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-extrabold shadow transition flex flex-col items-center justify-center gap-1 cursor-pointer">
@@ -154,7 +153,6 @@
                         <i class="fa-solid fa-file-import text-sm"></i>
                         <span>Whisper JSONファイルを解析スタート</span>
                     </div>
-                    <span class="text-[9px] text-red-100 font-normal">意味のまとまりで8文節バッチ自動解剖</span>
                     <input type="file" accept=".json" multiple onchange="window.handleWhisperJsonChange(event)" class="hidden">
                 </label>
             </div>
@@ -565,7 +563,7 @@
         // ---------- PRE-REQUEST RATE LIMITING GUARD ----------
         window.apiRateTracker = {
             requestTimestamps: [],
-            maxRequestsPerMinute: 12,
+            maxRequestsPerMinute: 120,
             
             async guardRateLimit() {
                 var now = Date.now();
@@ -1335,13 +1333,11 @@
             var dynamicChunks = createDynamicChunks(weightedBlocks);
             var totalChunks = dynamicChunks.length;
             var processedBlocksCount = 0;
+            var completedChunksCount = 0;
+            var CONCURRENCY_LIMIT = 4; // Tier 1向け4並列処理
 
-            for (var cIdx = 0; cIdx < totalChunks; cIdx++) {
+            async function processSingleChunk(cIdx) {
                 var chunkBlocks = dynamicChunks[cIdx];
-                processedBlocksCount += chunkBlocks.length;
-
-                var currentPct = Math.floor((processedBlocksCount / totalBlocks) * 100);
-                if (onProgress) onProgress(cIdx + 1, totalChunks, currentPct, fileNameLabel);
 
                 var inputChunkText = chunkBlocks.map(function(b) {
                     var jpLine = b.japanese ? ('\n(JP: ' + b.japanese + ')') : '\n(JP: 要翻訳)';
@@ -1431,6 +1427,24 @@
                             }
                         });
                     }
+
+                    if (chunkParsed.vocab && Array.isArray(chunkParsed.vocab)) {
+                        chunkParsed.vocab.forEach(function(vItem, vIdx) {
+                            var key = String(vItem.indonesian || '').trim().toLowerCase();
+                            if (key && !accumulatedVocabMap.has(key)) {
+                                accumulatedVocabMap.set(key, {
+                                    id: 'vocab-' + Date.now() + '-' + cIdx + '-' + vIdx,
+                                    indonesian: String(vItem.indonesian || '').trim(),
+                                    baseForm: String(vItem.baseForm || '').trim(),
+                                    japanese: String(vItem.japanese || '').trim(),
+                                    pos: String(vItem.pos || 'other').toLowerCase(),
+                                    context: String(vItem.context || '').trim(),
+                                    isKeyWord: Boolean(vItem.isKeyWord),
+                                    mastered: false
+                                });
+                            }
+                        });
+                    }
                 } catch (chunkErr) {
                     console.warn('[reanalyzeBlocksCore] Chunk error:', chunkErr);
                 }
@@ -1442,8 +1456,27 @@
                     }
                 });
 
-                await sleep(500);
+                processedBlocksCount += chunkBlocks.length;
+                completedChunksCount++;
+                var currentPct = Math.floor((processedBlocksCount / totalBlocks) * 100);
+                if (onProgress) onProgress(completedChunksCount, totalChunks, currentPct, fileNameLabel);
             }
+
+            var nextChunkIdx = 0;
+            async function worker() {
+                while (nextChunkIdx < totalChunks) {
+                    var myIdx = nextChunkIdx++;
+                    await processSingleChunk(myIdx);
+                    await sleep(20);
+                }
+            }
+
+            var workers = [];
+            var workerCount = Math.min(CONCURRENCY_LIMIT, totalChunks);
+            for (var w = 0; w < workerCount; w++) {
+                workers.push(worker());
+            }
+            await Promise.all(workers);
 
             return {
                 blocks: blocks,
