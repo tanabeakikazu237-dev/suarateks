@@ -258,7 +258,11 @@
                             var wavBlob = pcmToWav(combinedPcm, sampleRate);
                             saveTTSCache(cacheKey, wavBlob).then(function() {
                                 var objUrl = URL.createObjectURL(wavBlob);
-                                window.ttsSentenceCache.set(cacheKey, objUrl);
+                                if (cacheKey.startsWith('word_')) {
+                                    window.ttsWordCache.set(cacheKey, objUrl);
+                                } else {
+                                    window.ttsSentenceCache.set(cacheKey, objUrl);
+                                }
                             }).catch(function() {});
                         }
                         try { audioCtx.close(); } catch (e) {}
@@ -2139,81 +2143,53 @@
 
             // 再生中のナレーション等を安全に停止
             stopAllSpeech();
+            var myToken = window.ttsPlaybackToken;
 
-            var audioUrl = null;
             var cacheKey = 'word_iapetus_' + cleanWord.toLowerCase();
 
-            // 1. Check In-Memory Cache
-            if (window.ttsWordCache.has(cacheKey)) {
-                audioUrl = window.ttsWordCache.get(cacheKey);
-            } else {
-                try {
-                    // 2. Check IndexedDB Persistent Cache (SuaraTeksTTSCacheDB)
+            try {
+                // 1. In-Memory Cache または IndexedDB (SuaraTeksTTSCacheDB) にキャッシュがあれば0秒再生
+                var cachedUrl = window.ttsWordCache.get(cacheKey) || null;
+                if (!cachedUrl) {
                     var cachedBlob = await getTTSCache(cacheKey);
                     if (cachedBlob) {
-                        audioUrl = URL.createObjectURL(cachedBlob);
-                        window.ttsWordCache.set(cacheKey, audioUrl);
-                    } else {
-                        // 3. Request Gemini TTS API (gemini-2.5-flash-preview-tts with Iapetus)
-                        var wordPayload = {
-                            contents: [{ parts: [{ text: cleanWord }] }],
-                            generationConfig: {
-                                responseModalities: ["AUDIO"],
-                                speechConfig: {
-                                    voiceConfig: {
-                                        prebuiltVoiceConfig: { voiceName: "Iapetus" }
-                                    }
-                                }
-                            }
+                        cachedUrl = URL.createObjectURL(cachedBlob);
+                        window.ttsWordCache.set(cacheKey, cachedUrl);
+                    }
+                }
+
+                if (window.ttsPlaybackToken !== myToken) return;
+
+                if (cachedUrl) {
+                    await new Promise(function(resolve, reject) {
+                        var audio = new Audio(cachedUrl);
+                        audio.playbackRate = window.speechRate || 0.85;
+                        window.activeSpeechState = {
+                            blockId: null,
+                            audioEl: audio,
+                            audioCtx: null,
+                            ws: null,
+                            isPlaying: true,
+                            isPaused: false
                         };
 
-                        var resData = await fetchGeminiApi(apiKey, wordPayload, true);
-                        var part = resData.candidates && resData.candidates[0] && resData.candidates[0].content && resData.candidates[0].content.parts && resData.candidates[0].content.parts[0];
-                        var audioInline = part && part.inlineData;
-
-                        if (!audioInline || !audioInline.data) {
-                            throw new Error('単語TTS音声の生成に失敗しました');
-                        }
-
-                        var mimeType = audioInline.mimeType || 'audio/L16;rate=24000';
-                        var rateMatch = mimeType.match(/rate=(\d+)/);
-                        var sampleRate = rateMatch ? parseInt(rateMatch[1], 10) : 24000;
-
-                        var pcmBuffer = base64ToArrayBuffer(audioInline.data);
-                        var pcm16 = new Int16Array(pcmBuffer);
-                        var wavBlob = pcmToWav(pcm16, sampleRate);
-
-                        // Save Blob to IndexedDB
-                        await saveTTSCache(cacheKey, wavBlob);
-
-                        audioUrl = URL.createObjectURL(wavBlob);
-                        window.ttsWordCache.set(cacheKey, audioUrl);
-                    }
-                } catch (wordErr) {
-                    console.warn('Gemini word TTS error:', wordErr);
-                    showToast('単語音声生成エラー: ' + translateErrorMessage(wordErr.message), 'error');
-                    return;
+                        audio.onended = function() { resolve(); };
+                        audio.onerror = function() { reject(new Error('音声の再生中にエラーが発生しました')); };
+                        audio.play().catch(reject);
+                    });
+                } else {
+                    // 2. 初回未キャッシュ時は文再生と同じ HTTPS SSE ストリーミングで爆速生成＆キャッシュ保存
+                    await streamGeminiLiveTTS(cleanWord, null, cacheKey, myToken);
                 }
-            }
 
-            if (!audioUrl) return;
-
-            try {
-                var audio = new Audio(audioUrl);
-                audio.playbackRate = window.speechRate || 0.85;
-                window.activeSpeechState = { blockId: null, audioEl: audio, isPlaying: true };
-
-                audio.onended = function() {
-                    window.activeSpeechState = { blockId: null, audioEl: null, isPlaying: false };
-                };
-                audio.onerror = function() {
-                    window.activeSpeechState = { blockId: null, audioEl: null, isPlaying: false };
-                };
-
-                await audio.play();
-            } catch (playErr) {
-                window.activeSpeechState = { blockId: null, audioEl: null, isPlaying: false };
-                console.warn('Playback error:', playErr);
+                if (window.ttsPlaybackToken === myToken) {
+                    window.activeSpeechState = { blockId: null, audioEl: null, audioCtx: null, ws: null, isPlaying: false, isPaused: false };
+                }
+            } catch (wordErr) {
+                if (window.ttsPlaybackToken !== myToken) return;
+                console.warn('Gemini word TTS error:', wordErr);
+                window.activeSpeechState = { blockId: null, audioEl: null, audioCtx: null, ws: null, isPlaying: false, isPaused: false };
+                showToast('単語音声生成エラー: ' + translateErrorMessage(wordErr.message), 'error');
             }
         }
 
