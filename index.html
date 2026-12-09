@@ -806,84 +806,6 @@
             return window.activeSpeechState.warmWsPromise;
         }
 
-        // 次の文節をバックグラウンドで先読みキャッシュ
-        function prefetchNextBlockSpeech(currentBlockId) {
-            if (!currentBlockId || !window.transcriptBlocks) return;
-            var cleanId = currentBlockId.replace(/^[tg]-/, '');
-            var idx = window.transcriptBlocks.findIndex(function(b) { return b.id === cleanId; });
-            if (idx === -1 || idx + 1 >= window.transcriptBlocks.length) return;
-
-            var nextText = String(window.transcriptBlocks[idx + 1].indonesian || '').trim();
-            if (!nextText) return;
-            var nextCacheKey = 'sent:' + nextText.toLowerCase();
-            if (window.ttsSentenceCache.has(nextCacheKey)) return;
-
-            dbGetAudioCache(nextCacheKey).then(function(blob) {
-                if (blob) {
-                    window.ttsSentenceCache.set(nextCacheKey, blob);
-                } else {
-                    fetchSpeechSilentlyToCache(nextText, nextCacheKey);
-                }
-            });
-        }
-
-        function fetchSpeechSilentlyToCache(text, cacheKey) {
-            var apiKey = getApiKey();
-            if (!apiKey) return;
-            var wsUrl = 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent?key=' + encodeURIComponent(apiKey);
-            var bgWs = new WebSocket(wsUrl);
-            var pcmChunks = [];
-            var sampleRate = 24000;
-
-            bgWs.onopen = function() {
-                bgWs.send(JSON.stringify({
-                    setup: {
-                        model: "models/gemini-2.0-flash-exp",
-                        generationConfig: {
-                            responseModalities: ["AUDIO"],
-                            speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: "Puck" } } }
-                        },
-                        systemInstruction: { parts: [{ text: "Read aloud ONLY the exact Indonesian text provided." }] }
-                    }
-                }));
-            };
-
-            bgWs.onmessage = async function(ev) {
-                try {
-                    var raw = ev.data instanceof Blob ? await ev.data.text() : ev.data;
-                    var msg = JSON.parse(raw);
-                    if (msg.setupComplete) {
-                        bgWs.send(JSON.stringify({
-                            clientContent: { turns: [{ role: "user", parts: [{ text: text }] }], turnComplete: true }
-                        }));
-                        return;
-                    }
-                    if (msg.serverContent && msg.serverContent.modelTurn && Array.isArray(msg.serverContent.modelTurn.parts)) {
-                        msg.serverContent.modelTurn.parts.forEach(function(part) {
-                            if (part.inlineData && part.inlineData.data) {
-                                var rateMatch = (part.inlineData.mimeType || '').match(/rate=(\d+)/);
-                                if (rateMatch) sampleRate = parseInt(rateMatch[1], 10);
-                                var pcm16 = new Int16Array(base64ToArrayBuffer(part.inlineData.data));
-                                if (pcm16.length > 0) pcmChunks.push(pcm16);
-                            }
-                        });
-                    }
-                    if (msg.serverContent && msg.serverContent.turnComplete) {
-                        try { bgWs.close(); } catch (e) {}
-                        if (pcmChunks.length > 0) {
-                            var totalSamples = pcmChunks.reduce(function(acc, arr) { return acc + arr.length; }, 0);
-                            var mergedPcm = new Int16Array(totalSamples);
-                            var offset = 0;
-                            pcmChunks.forEach(function(arr) { mergedPcm.set(arr, offset); offset += arr.length; });
-                            var wavBlob = pcmToWav(mergedPcm, sampleRate);
-                            window.ttsSentenceCache.set(cacheKey, wavBlob);
-                            await dbSaveAudioCache(cacheKey, wavBlob);
-                        }
-                    }
-                } catch (e) {}
-            };
-        }
-
         function playCachedWavBlob(wavBlob, blockId) {
             var audioUrl = URL.createObjectURL(wavBlob);
             var audio = new Audio(audioUrl);
@@ -895,7 +817,6 @@
 
             if (blockId) {
                 updateBlockToggleUI(blockId, 'playing');
-                prefetchNextBlockSpeech(blockId);
             }
 
             audio.onended = function() {
@@ -945,11 +866,11 @@
                 return;
             }
 
-            // 3. 常時接続プールから接続済みのWebSocketを即時取得（ハンドシェイク待ち時間ゼロ）
+            // 3. 常時接続プールから接続済みのWebSocketを即時取得（単発集中リクエスト）
             if (blockId) updateBlockToggleUI(blockId, 'loading');
             var audioCtx = ensureLiveAudioContext();
             var sampleRate = 24000;
-            var nextStartTime = audioCtx.currentTime + 0.01;
+            var nextStartTime = audioCtx.currentTime + 0.02;
             var pcmChunks = [];
             var hasStartedPlaying = false;
             var playbackRate = window.speechRate || 0.85;
@@ -958,9 +879,6 @@
             window.activeSpeechState.warmWs = null;
             window.activeSpeechState.warmWsReady = false;
             window.activeSpeechState.warmWsPromise = null;
-
-            // 次回用にバックグラウンドで新しい接続を即座に待機開始
-            setTimeout(prewarmLiveConnection, 50);
 
             if (!ws || ws.readyState !== WebSocket.OPEN) {
                 var wsUrl = 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent?key=' + encodeURIComponent(apiKey);
@@ -1016,7 +934,7 @@
                                 source.connect(audioCtx.destination);
 
                                 var now = audioCtx.currentTime;
-                                if (nextStartTime < now) nextStartTime = now + 0.005;
+                                if (nextStartTime < now) nextStartTime = now + 0.01;
 
                                 source.start(nextStartTime);
                                 window.activeSpeechState.activeSources.push(source);
@@ -1026,7 +944,6 @@
                                     hasStartedPlaying = true;
                                     if (blockId) {
                                         updateBlockToggleUI(blockId, 'playing');
-                                        prefetchNextBlockSpeech(blockId);
                                     }
                                 }
                             }
@@ -1055,6 +972,7 @@
                                 window.activeSpeechState.blockId = null;
                                 window.activeSpeechState.isPlaying = false;
                             }
+                            prewarmLiveConnection();
                         }, remainingMs);
                     }
                 } catch (parseErr) {}
@@ -1065,6 +983,20 @@
                 window.activeSpeechState.ws = null;
                 window.activeSpeechState.blockId = null;
                 window.activeSpeechState.isPlaying = false;
+                showToast('Live音声接続エラーが発生しました', 'error');
+            };
+
+            ws.onclose = function(ev) {
+                if (!hasStartedPlaying) {
+                    if (blockId) updateBlockToggleUI(blockId, 'stopped');
+                    window.activeSpeechState.ws = null;
+                    window.activeSpeechState.blockId = null;
+                    window.activeSpeechState.isPlaying = false;
+                    if (ev && (ev.code === 1008 || ev.code === 4001 || ev.code === 4003)) {
+                        openModal('apiKeyModal', true);
+                        showToast('API Key認証エラーです。有効なキーを設定してください。', 'error');
+                    }
+                }
             };
 
             if (ws.readyState === WebSocket.OPEN) {
@@ -2076,294 +2008,14 @@
                 localStorage.setItem('suarateks_gemini_key', clean);
                 showToast('API Keyを保存しました！', 'info');
                 closeModal('apiKeyModal');
+                prewarmLiveConnection();
             } else {
                 showToast('有効なAPI Keyを入力してください', 'error');
             }
         }
 
-        // =========================================================================
-        // Gemini Multimodal Live API 音声エンジン
-        // （WebSocketリアルタイムストリーミング ＋ Web Audio API即時連結再生 ＋ IndexedDB永続WAVキャッシュ）
-        // =========================================================================
-
-        function stopAllSpeech() {
-            var prevBlockId = window.activeSpeechState.blockId;
-
-            if (window.activeSpeechState.ws) {
-                try { window.activeSpeechState.ws.close(); } catch (e) {}
-                window.activeSpeechState.ws = null;
-            }
-
-            if (window.activeSpeechState.activeSources && window.activeSpeechState.activeSources.length > 0) {
-                window.activeSpeechState.activeSources.forEach(function(src) {
-                    try { src.stop(); } catch (e) {}
-                });
-                window.activeSpeechState.activeSources = [];
-            }
-
-            if (window.activeSpeechState.audioEl) {
-                try {
-                    window.activeSpeechState.audioEl.pause();
-                    window.activeSpeechState.audioEl.currentTime = 0;
-                } catch (e) {}
-                window.activeSpeechState.audioEl = null;
-            }
-
-            if ('speechSynthesis' in window) {
-                window.speechSynthesis.cancel();
-            }
-
-            if (prevBlockId) {
-                updateBlockToggleUI(prevBlockId, 'stopped');
-            }
-
-            window.activeSpeechState.blockId = null;
-            window.activeSpeechState.isPlaying = false;
-        }
-
-        function ensureLiveAudioContext() {
-            if (!window.activeSpeechState.audioCtx || window.activeSpeechState.audioCtx.state === 'closed') {
-                var AudioCtx = window.AudioContext || window.webkitAudioContext;
-                window.activeSpeechState.audioCtx = new AudioCtx();
-            }
-            if (window.activeSpeechState.audioCtx.state === 'suspended') {
-                window.activeSpeechState.audioCtx.resume();
-            }
-            return window.activeSpeechState.audioCtx;
-        }
-
-        function playCachedWavBlob(wavBlob, blockId) {
-            var audioUrl = URL.createObjectURL(wavBlob);
-            var audio = new Audio(audioUrl);
-            audio.playbackRate = window.speechRate || 0.85;
-
-            window.activeSpeechState.blockId = blockId || null;
-            window.activeSpeechState.audioEl = audio;
-            window.activeSpeechState.isPlaying = true;
-
-            if (blockId) updateBlockToggleUI(blockId, 'playing');
-
-            audio.onended = function() {
-                URL.revokeObjectURL(audioUrl);
-                if (blockId) updateBlockToggleUI(blockId, 'stopped');
-                window.activeSpeechState.blockId = null;
-                window.activeSpeechState.audioEl = null;
-                window.activeSpeechState.isPlaying = false;
-            };
-
-            audio.onerror = function() {
-                URL.revokeObjectURL(audioUrl);
-                if (blockId) updateBlockToggleUI(blockId, 'stopped');
-                window.activeSpeechState.blockId = null;
-                window.activeSpeechState.audioEl = null;
-                window.activeSpeechState.isPlaying = false;
-                showToast('キャッシュ音声の再生中にエラーが発生しました', 'error');
-            };
-
-            return audio.play();
-        }
-
-        async function streamGeminiLiveSpeech(textToSpeak, blockId, isWordMode) {
-            var cleanText = String(textToSpeak || '').trim();
-            if (!cleanText) return;
-
-            var apiKey = getApiKey();
-            if (!apiKey) {
-                openModal('apiKeyModal');
-                showToast('Gemini API Keyを設定してください', 'error');
-                return;
-            }
-
-            var cacheKey = (isWordMode ? 'word:' : 'sent:') + cleanText.toLowerCase();
-            var memMap = isWordMode ? window.ttsWordCache : window.ttsSentenceCache;
-
-            // 1. メモリキャッシュ確認（ゼロ遅延即時再生）
-            if (memMap.has(cacheKey)) {
-                await playCachedWavBlob(memMap.get(cacheKey), blockId);
-                return;
-            }
-
-            // 2. IndexedDB 永続WAVキャッシュ確認（リロード後も即時再生）
-            var dbCachedBlob = await dbGetAudioCache(cacheKey);
-            if (dbCachedBlob) {
-                memMap.set(cacheKey, dbCachedBlob);
-                await playCachedWavBlob(dbCachedBlob, blockId);
-                return;
-            }
-
-            // 3. キャッシュ未ヒット時: Multimodal Live API WebSocket リアルタイムストリーミング再生
-            if (blockId) updateBlockToggleUI(blockId, 'loading');
-
-            var audioCtx = ensureLiveAudioContext();
-            var sampleRate = 24000;
-            var nextStartTime = audioCtx.currentTime + 0.03;
-            var pcmChunks = [];
-            var hasStartedPlaying = false;
-            var playbackRate = window.speechRate || 0.85;
-
-            var wsUrl = 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent?key=' + encodeURIComponent(apiKey);
-            var ws = new WebSocket(wsUrl);
-
-            window.activeSpeechState.blockId = blockId || null;
-            window.activeSpeechState.ws = ws;
-            window.activeSpeechState.activeSources = [];
-            window.activeSpeechState.isPlaying = true;
-
-            ws.onopen = function() {
-                var setupMsg = {
-                    setup: {
-                        model: "models/gemini-2.0-flash-exp",
-                        generationConfig: {
-                            responseModalities: ["AUDIO"],
-                            speechConfig: {
-                                voiceConfig: {
-                                    prebuiltVoiceConfig: {
-                                        voiceName: "Puck"
-                                    }
-                                }
-                            }
-                        },
-                        systemInstruction: {
-                            parts: [{
-                                text: "You are a native Indonesian voice narrator. Read aloud ONLY the exact Indonesian text provided by the user with natural, clear pronunciation. Do NOT translate, explain, or add any extra words."
-                            }]
-                        }
-                    }
-                };
-                ws.send(JSON.stringify(setupMsg));
-            };
-
-            ws.onmessage = async function(event) {
-                try {
-                    var rawData = event.data;
-                    if (rawData instanceof Blob) {
-                        rawData = await rawData.text();
-                    }
-                    var msg = JSON.parse(rawData);
-
-                    // セットアップ完了後に発話テキストを即座に送信
-                    if (msg.setupComplete) {
-                        var clientContentMsg = {
-                            clientContent: {
-                                turns: [{
-                                    role: "user",
-                                    parts: [{ text: cleanText }]
-                                }],
-                                turnComplete: true
-                            }
-                        };
-                        ws.send(JSON.stringify(clientContentMsg));
-                        return;
-                    }
-
-                    // リアルタイムPCMチャンク受信＆Web Audio API 即時連結スケジューリング再生
-                    if (msg.serverContent && msg.serverContent.modelTurn && Array.isArray(msg.serverContent.modelTurn.parts)) {
-                        for (var i = 0; i < msg.serverContent.modelTurn.parts.length; i++) {
-                            var part = msg.serverContent.modelTurn.parts[i];
-                            if (part.inlineData && part.inlineData.data) {
-                                var mimeType = part.inlineData.mimeType || '';
-                                var rateMatch = mimeType.match(/rate=(\d+)/);
-                                if (rateMatch) {
-                                    sampleRate = parseInt(rateMatch[1], 10);
-                                }
-
-                                var pcmBuffer = base64ToArrayBuffer(part.inlineData.data);
-                                var pcm16 = new Int16Array(pcmBuffer);
-                                if (pcm16.length === 0) continue;
-
-                                pcmChunks.push(pcm16);
-
-                                // Int16 -> Float32 変換してAudioBuffer作成
-                                var float32 = new Float32Array(pcm16.length);
-                                for (var s = 0; s < pcm16.length; s++) {
-                                    float32[s] = pcm16[s] / 32768.0;
-                                }
-
-                                var audioBuffer = audioCtx.createBuffer(1, float32.length, sampleRate);
-                                audioBuffer.copyToChannel(float32, 0);
-
-                                var source = audioCtx.createBufferSource();
-                                source.buffer = audioBuffer;
-                                source.playbackRate.value = playbackRate;
-                                source.connect(audioCtx.destination);
-
-                                var now = audioCtx.currentTime;
-                                if (nextStartTime < now) {
-                                    nextStartTime = now + 0.01;
-                                }
-
-                                source.start(nextStartTime);
-                                window.activeSpeechState.activeSources.push(source);
-
-                                var chunkDuration = audioBuffer.duration / playbackRate;
-                                nextStartTime += chunkDuration;
-
-                                if (!hasStartedPlaying) {
-                                    hasStartedPlaying = true;
-                                    if (blockId) updateBlockToggleUI(blockId, 'playing');
-                                }
-                            }
-                        }
-                    }
-
-                    // ターン完了時: 連結したPCM全体をWAV変換し、メモリ＋IndexedDBへ永続保存
-                    if (msg.serverContent && msg.serverContent.turnComplete) {
-                        try { ws.close(); } catch (e) {}
-                        window.activeSpeechState.ws = null;
-
-                        if (pcmChunks.length > 0) {
-                            var totalSamples = pcmChunks.reduce(function(acc, arr) { return acc + arr.length; }, 0);
-                            var mergedPcm = new Int16Array(totalSamples);
-                            var offset = 0;
-                            pcmChunks.forEach(function(arr) {
-                                mergedPcm.set(arr, offset);
-                                offset += arr.length;
-                            });
-
-                            var wavBlob = pcmToWav(mergedPcm, sampleRate);
-                            memMap.set(cacheKey, wavBlob);
-                            await dbSaveAudioCache(cacheKey, wavBlob);
-                        }
-
-                        var remainingMs = Math.max(0, (nextStartTime - audioCtx.currentTime) * 1000) + 80;
-                        setTimeout(function() {
-                            if (window.activeSpeechState.blockId === blockId) {
-                                if (blockId) updateBlockToggleUI(blockId, 'stopped');
-                                window.activeSpeechState.blockId = null;
-                                window.activeSpeechState.isPlaying = false;
-                            }
-                        }, remainingMs);
-                    }
-                } catch (parseErr) {
-                    console.warn('Live WebSocket message handling error:', parseErr);
-                }
-            };
-
-            ws.onerror = function() {
-                if (blockId) updateBlockToggleUI(blockId, 'stopped');
-                window.activeSpeechState.ws = null;
-                window.activeSpeechState.blockId = null;
-                window.activeSpeechState.isPlaying = false;
-                showToast('Live音声ストリーミング接続エラーが発生しました', 'error');
-            };
-
-            ws.onclose = function(ev) {
-                if (!hasStartedPlaying && ev && ev.code !== 1000 && ev.code !== 1005) {
-                    if (blockId) updateBlockToggleUI(blockId, 'stopped');
-                    window.activeSpeechState.ws = null;
-                    window.activeSpeechState.blockId = null;
-                    window.activeSpeechState.isPlaying = false;
-                    if (ev.code === 1008 || ev.code === 4001 || ev.code === 4003) {
-                        openModal('apiKeyModal', true);
-                        showToast('API Key認証エラーです。有効なキーを設定してください。', 'error');
-                    }
-                }
-            };
-        }
-
         async function speakSentenceGeminiTTS(textToSpeak, blockId) {
             if (blockId && window.activeSpeechState.blockId === blockId) {
-                // キャッシュ済みのHTMLAudioElement再生中の一時停止・再開トグル
                 if (window.activeSpeechState.audioEl) {
                     if (window.activeSpeechState.audioEl.paused) {
                         window.activeSpeechState.audioEl.play();
@@ -2377,7 +2029,6 @@
                         return;
                     }
                 }
-                // WebSocketリアルタイムストリーミング再生中の停止トグル
                 if (window.activeSpeechState.isPlaying) {
                     stopAllSpeech();
                     return;
