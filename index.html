@@ -602,12 +602,14 @@
             ws: null,
             audioCtx: null,
             activeSources: [],
-            isPlaying: false
+            isPlaying: false,
+            warmWs: null,
+            warmWsReady: false,
+            warmWsPromise: null
         };
 
         var sleep = function(ms) { return new Promise(function(resolve) { setTimeout(resolve, ms); }); };
 
-        // ---------- PRE-REQUEST SMART GUARD (事前判断＆トークン/レート制御エンジン) ----------
         window.apiRateTracker = {
             requestTimestamps: [],
             maxRequestsPerMinute: 12,
@@ -646,7 +648,6 @@
                 isSafe: outputTokensEst < 6500
             };
         }
-        // -----------------------------------------------------------------------------------
 
         function translateErrorMessage(rawMessage) {
             var str = String(rawMessage || '').toLowerCase();
@@ -681,6 +682,406 @@
             if (slider) slider.value = window.speechRate;
             if (window.activeSpeechState.audioEl) {
                 window.activeSpeechState.audioEl.playbackRate = window.speechRate;
+            }
+        }
+
+        // =========================================================================
+        // Gemini Multimodal Live API 音声エンジン（高速常時接続プール＋先読み対応）
+        // =========================================================================
+
+        function stopAllSpeech() {
+            var prevBlockId = window.activeSpeechState.blockId;
+
+            if (window.activeSpeechState.ws) {
+                try { window.activeSpeechState.ws.close(); } catch (e) {}
+                window.activeSpeechState.ws = null;
+            }
+
+            if (window.activeSpeechState.activeSources && window.activeSpeechState.activeSources.length > 0) {
+                window.activeSpeechState.activeSources.forEach(function(src) {
+                    try { src.stop(); } catch (e) {}
+                });
+                window.activeSpeechState.activeSources = [];
+            }
+
+            if (window.activeSpeechState.audioEl) {
+                try {
+                    window.activeSpeechState.audioEl.pause();
+                    window.activeSpeechState.audioEl.currentTime = 0;
+                } catch (e) {}
+                window.activeSpeechState.audioEl = null;
+            }
+
+            if ('speechSynthesis' in window) {
+                window.speechSynthesis.cancel();
+            }
+
+            if (prevBlockId) {
+                updateBlockToggleUI(prevBlockId, 'stopped');
+            }
+
+            window.activeSpeechState.blockId = null;
+            window.activeSpeechState.isPlaying = false;
+        }
+
+        function ensureLiveAudioContext() {
+            if (!window.activeSpeechState.audioCtx || window.activeSpeechState.audioCtx.state === 'closed') {
+                var AudioCtx = window.AudioContext || window.webkitAudioContext;
+                window.activeSpeechState.audioCtx = new AudioCtx();
+            }
+            if (window.activeSpeechState.audioCtx.state === 'suspended') {
+                window.activeSpeechState.audioCtx.resume();
+            }
+            return window.activeSpeechState.audioCtx;
+        }
+
+        // 事前にWebSocket接続とsetupCompleteを完了させておく（クリック時のハンドシェイク遅延をゼロにする）
+        function prewarmLiveConnection() {
+            var apiKey = getApiKey();
+            if (!apiKey) return Promise.resolve(null);
+
+            if (window.activeSpeechState.warmWs && window.activeSpeechState.warmWs.readyState === WebSocket.OPEN && window.activeSpeechState.warmWsReady) {
+                return Promise.resolve(window.activeSpeechState.warmWs);
+            }
+            if (window.activeSpeechState.warmWsPromise) {
+                return window.activeSpeechState.warmWsPromise;
+            }
+
+            window.activeSpeechState.warmWsPromise = new Promise(function(resolve) {
+                var wsUrl = 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent?key=' + encodeURIComponent(apiKey);
+                var ws = new WebSocket(wsUrl);
+                window.activeSpeechState.warmWs = ws;
+                window.activeSpeechState.warmWsReady = false;
+
+                ws.onopen = function() {
+                    var setupMsg = {
+                        setup: {
+                            model: "models/gemini-2.0-flash-exp",
+                            generationConfig: {
+                                responseModalities: ["AUDIO"],
+                                speechConfig: {
+                                    voiceConfig: {
+                                        prebuiltVoiceConfig: { voiceName: "Puck" }
+                                    }
+                                }
+                            },
+                            systemInstruction: {
+                                parts: [{
+                                    text: "Read aloud ONLY the exact Indonesian text provided. Do NOT translate or add words."
+                                }]
+                            }
+                        }
+                    };
+                    ws.send(JSON.stringify(setupMsg));
+                };
+
+                ws.onmessage = async function(ev) {
+                    try {
+                        var raw = ev.data instanceof Blob ? await ev.data.text() : ev.data;
+                        var msg = JSON.parse(raw);
+                        if (msg.setupComplete) {
+                            window.activeSpeechState.warmWsReady = true;
+                            window.activeSpeechState.warmWsPromise = null;
+                            resolve(ws);
+                        }
+                    } catch (e) {}
+                };
+
+                ws.onerror = function() {
+                    window.activeSpeechState.warmWs = null;
+                    window.activeSpeechState.warmWsReady = false;
+                    window.activeSpeechState.warmWsPromise = null;
+                    resolve(null);
+                };
+
+                ws.onclose = function() {
+                    if (!window.activeSpeechState.warmWsReady) {
+                        window.activeSpeechState.warmWs = null;
+                        window.activeSpeechState.warmWsPromise = null;
+                        resolve(null);
+                    }
+                };
+            });
+
+            return window.activeSpeechState.warmWsPromise;
+        }
+
+        // 次の文節をバックグラウンドで先読みキャッシュ
+        function prefetchNextBlockSpeech(currentBlockId) {
+            if (!currentBlockId || !window.transcriptBlocks) return;
+            var cleanId = currentBlockId.replace(/^[tg]-/, '');
+            var idx = window.transcriptBlocks.findIndex(function(b) { return b.id === cleanId; });
+            if (idx === -1 || idx + 1 >= window.transcriptBlocks.length) return;
+
+            var nextText = String(window.transcriptBlocks[idx + 1].indonesian || '').trim();
+            if (!nextText) return;
+            var nextCacheKey = 'sent:' + nextText.toLowerCase();
+            if (window.ttsSentenceCache.has(nextCacheKey)) return;
+
+            dbGetAudioCache(nextCacheKey).then(function(blob) {
+                if (blob) {
+                    window.ttsSentenceCache.set(nextCacheKey, blob);
+                } else {
+                    fetchSpeechSilentlyToCache(nextText, nextCacheKey);
+                }
+            });
+        }
+
+        function fetchSpeechSilentlyToCache(text, cacheKey) {
+            var apiKey = getApiKey();
+            if (!apiKey) return;
+            var wsUrl = 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent?key=' + encodeURIComponent(apiKey);
+            var bgWs = new WebSocket(wsUrl);
+            var pcmChunks = [];
+            var sampleRate = 24000;
+
+            bgWs.onopen = function() {
+                bgWs.send(JSON.stringify({
+                    setup: {
+                        model: "models/gemini-2.0-flash-exp",
+                        generationConfig: {
+                            responseModalities: ["AUDIO"],
+                            speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: "Puck" } } }
+                        },
+                        systemInstruction: { parts: [{ text: "Read aloud ONLY the exact Indonesian text provided." }] }
+                    }
+                }));
+            };
+
+            bgWs.onmessage = async function(ev) {
+                try {
+                    var raw = ev.data instanceof Blob ? await ev.data.text() : ev.data;
+                    var msg = JSON.parse(raw);
+                    if (msg.setupComplete) {
+                        bgWs.send(JSON.stringify({
+                            clientContent: { turns: [{ role: "user", parts: [{ text: text }] }], turnComplete: true }
+                        }));
+                        return;
+                    }
+                    if (msg.serverContent && msg.serverContent.modelTurn && Array.isArray(msg.serverContent.modelTurn.parts)) {
+                        msg.serverContent.modelTurn.parts.forEach(function(part) {
+                            if (part.inlineData && part.inlineData.data) {
+                                var rateMatch = (part.inlineData.mimeType || '').match(/rate=(\d+)/);
+                                if (rateMatch) sampleRate = parseInt(rateMatch[1], 10);
+                                var pcm16 = new Int16Array(base64ToArrayBuffer(part.inlineData.data));
+                                if (pcm16.length > 0) pcmChunks.push(pcm16);
+                            }
+                        });
+                    }
+                    if (msg.serverContent && msg.serverContent.turnComplete) {
+                        try { bgWs.close(); } catch (e) {}
+                        if (pcmChunks.length > 0) {
+                            var totalSamples = pcmChunks.reduce(function(acc, arr) { return acc + arr.length; }, 0);
+                            var mergedPcm = new Int16Array(totalSamples);
+                            var offset = 0;
+                            pcmChunks.forEach(function(arr) { mergedPcm.set(arr, offset); offset += arr.length; });
+                            var wavBlob = pcmToWav(mergedPcm, sampleRate);
+                            window.ttsSentenceCache.set(cacheKey, wavBlob);
+                            await dbSaveAudioCache(cacheKey, wavBlob);
+                        }
+                    }
+                } catch (e) {}
+            };
+        }
+
+        function playCachedWavBlob(wavBlob, blockId) {
+            var audioUrl = URL.createObjectURL(wavBlob);
+            var audio = new Audio(audioUrl);
+            audio.playbackRate = window.speechRate || 0.85;
+
+            window.activeSpeechState.blockId = blockId || null;
+            window.activeSpeechState.audioEl = audio;
+            window.activeSpeechState.isPlaying = true;
+
+            if (blockId) {
+                updateBlockToggleUI(blockId, 'playing');
+                prefetchNextBlockSpeech(blockId);
+            }
+
+            audio.onended = function() {
+                URL.revokeObjectURL(audioUrl);
+                if (blockId) updateBlockToggleUI(blockId, 'stopped');
+                window.activeSpeechState.blockId = null;
+                window.activeSpeechState.audioEl = null;
+                window.activeSpeechState.isPlaying = false;
+            };
+
+            audio.onerror = function() {
+                URL.revokeObjectURL(audioUrl);
+                if (blockId) updateBlockToggleUI(blockId, 'stopped');
+                window.activeSpeechState.blockId = null;
+                window.activeSpeechState.audioEl = null;
+                window.activeSpeechState.isPlaying = false;
+            };
+
+            return audio.play();
+        }
+
+        async function streamGeminiLiveSpeech(textToSpeak, blockId, isWordMode) {
+            var cleanText = String(textToSpeak || '').trim();
+            if (!cleanText) return;
+
+            var apiKey = getApiKey();
+            if (!apiKey) {
+                openModal('apiKeyModal');
+                showToast('Gemini API Keyを設定してください', 'error');
+                return;
+            }
+
+            var cacheKey = (isWordMode ? 'word:' : 'sent:') + cleanText.toLowerCase();
+            var memMap = isWordMode ? window.ttsWordCache : window.ttsSentenceCache;
+
+            // 1. メモリキャッシュ（即時再生）
+            if (memMap.has(cacheKey)) {
+                await playCachedWavBlob(memMap.get(cacheKey), blockId);
+                return;
+            }
+
+            // 2. IndexedDB永続キャッシュ（即時再生）
+            var dbCachedBlob = await dbGetAudioCache(cacheKey);
+            if (dbCachedBlob) {
+                memMap.set(cacheKey, dbCachedBlob);
+                await playCachedWavBlob(dbCachedBlob, blockId);
+                return;
+            }
+
+            // 3. 常時接続プールから接続済みのWebSocketを即時取得（ハンドシェイク待ち時間ゼロ）
+            if (blockId) updateBlockToggleUI(blockId, 'loading');
+            var audioCtx = ensureLiveAudioContext();
+            var sampleRate = 24000;
+            var nextStartTime = audioCtx.currentTime + 0.01;
+            var pcmChunks = [];
+            var hasStartedPlaying = false;
+            var playbackRate = window.speechRate || 0.85;
+
+            var ws = await prewarmLiveConnection();
+            window.activeSpeechState.warmWs = null;
+            window.activeSpeechState.warmWsReady = false;
+            window.activeSpeechState.warmWsPromise = null;
+
+            // 次回用にバックグラウンドで新しい接続を即座に待機開始
+            setTimeout(prewarmLiveConnection, 50);
+
+            if (!ws || ws.readyState !== WebSocket.OPEN) {
+                var wsUrl = 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent?key=' + encodeURIComponent(apiKey);
+                ws = new WebSocket(wsUrl);
+            }
+
+            window.activeSpeechState.blockId = blockId || null;
+            window.activeSpeechState.ws = ws;
+            window.activeSpeechState.activeSources = [];
+            window.activeSpeechState.isPlaying = true;
+
+            function sendTextNow() {
+                ws.send(JSON.stringify({
+                    clientContent: {
+                        turns: [{ role: "user", parts: [{ text: cleanText }] }],
+                        turnComplete: true
+                    }
+                }));
+            }
+
+            ws.onmessage = async function(event) {
+                try {
+                    var rawData = event.data instanceof Blob ? await event.data.text() : event.data;
+                    var msg = JSON.parse(rawData);
+
+                    if (msg.setupComplete) {
+                        sendTextNow();
+                        return;
+                    }
+
+                    if (msg.serverContent && msg.serverContent.modelTurn && Array.isArray(msg.serverContent.modelTurn.parts)) {
+                        for (var i = 0; i < msg.serverContent.modelTurn.parts.length; i++) {
+                            var part = msg.serverContent.modelTurn.parts[i];
+                            if (part.inlineData && part.inlineData.data) {
+                                var rateMatch = (part.inlineData.mimeType || '').match(/rate=(\d+)/);
+                                if (rateMatch) sampleRate = parseInt(rateMatch[1], 10);
+
+                                var pcm16 = new Int16Array(base64ToArrayBuffer(part.inlineData.data));
+                                if (pcm16.length === 0) continue;
+                                pcmChunks.push(pcm16);
+
+                                var float32 = new Float32Array(pcm16.length);
+                                for (var s = 0; s < pcm16.length; s++) {
+                                    float32[s] = pcm16[s] / 32768.0;
+                                }
+
+                                var audioBuffer = audioCtx.createBuffer(1, float32.length, sampleRate);
+                                audioBuffer.copyToChannel(float32, 0);
+
+                                var source = audioCtx.createBufferSource();
+                                source.buffer = audioBuffer;
+                                source.playbackRate.value = playbackRate;
+                                source.connect(audioCtx.destination);
+
+                                var now = audioCtx.currentTime;
+                                if (nextStartTime < now) nextStartTime = now + 0.005;
+
+                                source.start(nextStartTime);
+                                window.activeSpeechState.activeSources.push(source);
+                                nextStartTime += (audioBuffer.duration / playbackRate);
+
+                                if (!hasStartedPlaying) {
+                                    hasStartedPlaying = true;
+                                    if (blockId) {
+                                        updateBlockToggleUI(blockId, 'playing');
+                                        prefetchNextBlockSpeech(blockId);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (msg.serverContent && msg.serverContent.turnComplete) {
+                        try { ws.close(); } catch (e) {}
+                        window.activeSpeechState.ws = null;
+
+                        if (pcmChunks.length > 0) {
+                            var totalSamples = pcmChunks.reduce(function(acc, arr) { return acc + arr.length; }, 0);
+                            var mergedPcm = new Int16Array(totalSamples);
+                            var offset = 0;
+                            pcmChunks.forEach(function(arr) { mergedPcm.set(arr, offset); offset += arr.length; });
+
+                            var wavBlob = pcmToWav(mergedPcm, sampleRate);
+                            memMap.set(cacheKey, wavBlob);
+                            await dbSaveAudioCache(cacheKey, wavBlob);
+                        }
+
+                        var remainingMs = Math.max(0, (nextStartTime - audioCtx.currentTime) * 1000) + 50;
+                        setTimeout(function() {
+                            if (window.activeSpeechState.blockId === blockId) {
+                                if (blockId) updateBlockToggleUI(blockId, 'stopped');
+                                window.activeSpeechState.blockId = null;
+                                window.activeSpeechState.isPlaying = false;
+                            }
+                        }, remainingMs);
+                    }
+                } catch (parseErr) {}
+            };
+
+            ws.onerror = function() {
+                if (blockId) updateBlockToggleUI(blockId, 'stopped');
+                window.activeSpeechState.ws = null;
+                window.activeSpeechState.blockId = null;
+                window.activeSpeechState.isPlaying = false;
+            };
+
+            if (ws.readyState === WebSocket.OPEN) {
+                sendTextNow();
+            } else {
+                ws.onopen = function() {
+                    ws.send(JSON.stringify({
+                        setup: {
+                            model: "models/gemini-2.0-flash-exp",
+                            generationConfig: {
+                                responseModalities: ["AUDIO"],
+                                speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: "Puck" } } }
+                            },
+                            systemInstruction: { parts: [{ text: "Read aloud ONLY the exact Indonesian text provided." }] }
+                        }
+                    }));
+                };
             }
         }
 
@@ -2615,6 +3016,7 @@
             setSpeechRate(0.85);
             loadHistoryFromStorage();
             initDropzoneEvents();
+            prewarmLiveConnection();
         });
     </script>
 </body>
