@@ -550,11 +550,8 @@
         // In-memory ObjectURL Maps
         window.ttsSentenceCache = new Map();
         window.ttsWordCache = new Map();
-        window.ttsInflightMap = new Map();
-        window.ttsPlaybackToken = 0;
-        window.ttsPrefetchToken = 0;
 
-        window.activeSpeechState = { blockId: null, audioEl: null, audioCtx: null, ws: null, isPlaying: false, isPaused: false };
+        window.activeSpeechState = { blockId: null, audioEl: null, audioCtx: null, abortController: null, isPlaying: false };
 
         // Interaction state variables for double tap vs single tap
         window.wordClickTimer = null;
@@ -638,11 +635,6 @@
             if (window.activeSpeechState.audioEl) {
                 window.activeSpeechState.audioEl.playbackRate = window.speechRate;
             }
-            if (window.activeSpeechState.activeSources) {
-                window.activeSpeechState.activeSources.forEach(function(src) {
-                    try { src.playbackRate.value = window.speechRate; } catch (e) {}
-                });
-            }
         }
 
         function setFontSize(val) {
@@ -660,7 +652,8 @@
         }
 
         function getApiKey() { 
-            var key = localStorage.getItem('suarateks_gemini_key') || '';
+            var key = '';
+            try { key = localStorage.getItem('suarateks_gemini_key') || ''; } catch (e) {}
             return String(key).trim().replace(/^["']|["']$/g, '');
         }
 
@@ -867,7 +860,6 @@
 
             await window.apiRateTracker.guardRateLimit();
 
-            // FIXED MODELS: gemini-2.5-flash-preview-tts for TTS & gemini-3.8-flash for Text
             var modelName = isTtsRequest ? 'gemini-2.5-flash-preview-tts' : 'gemini-3.8-flash';
             var url = 'https://generativelanguage.googleapis.com/v1beta/models/' + modelName + ':generateContent?key=' + encodeURIComponent(cleanKey);
 
@@ -1809,7 +1801,7 @@
             var input = document.getElementById('apiKeyInput');
             var clean = String(input ? input.value : '').trim().replace(/^["']|["']$/g, '');
             if (clean && clean.length > 5) {
-                localStorage.setItem('suarateks_gemini_key', clean);
+                try { localStorage.setItem('suarateks_gemini_key', clean); } catch (e) {}
                 showToast('API Keyを保存しました！', 'info');
                 closeModal('apiKeyModal');
             } else {
@@ -1818,19 +1810,17 @@
         }
 
         function stopAllSpeech() {
-            window.ttsPlaybackToken++;
-            window.ttsPrefetchToken++;
-            if (window.activeSpeechState.ws) {
-                try { window.activeSpeechState.ws.close(); } catch (e) {}
-                window.activeSpeechState.ws = null;
-            }
-            if (window.activeSpeechState.audioCtx) {
-                try { window.activeSpeechState.audioCtx.close(); } catch (e) {}
-                window.activeSpeechState.audioCtx = null;
+            if (window.activeSpeechState.abortController) {
+                try { window.activeSpeechState.abortController.abort(); } catch (e) {}
+                window.activeSpeechState.abortController = null;
             }
             if (window.activeSpeechState.audioEl) {
                 window.activeSpeechState.audioEl.pause();
                 window.activeSpeechState.audioEl = null;
+            }
+            if (window.activeSpeechState.audioCtx) {
+                try { window.activeSpeechState.audioCtx.close(); } catch (e) {}
+                window.activeSpeechState.audioCtx = null;
             }
             if ('speechSynthesis' in window) {
                 window.speechSynthesis.cancel();
@@ -1838,34 +1828,20 @@
             if (window.activeSpeechState.blockId) {
                 updateBlockToggleUI(window.activeSpeechState.blockId, 'stopped');
             }
-            window.activeSpeechState = { blockId: null, audioEl: null, audioCtx: null, ws: null, isPlaying: false, isPaused: false };
+            window.activeSpeechState = { blockId: null, audioEl: null, audioCtx: null, abortController: null, isPlaying: false };
         }
 
-        // ---------- GEMINI STREAMING TTS (HTTPS SSE ストリーミング + Iapetus + IndexedDB WAVキャッシュ) ----------
-        async function streamGeminiLiveTTS(textToSpeak, blockId, cacheKey, myToken) {
-            var cleanKey = String(getApiKey() || '').trim().replace(/^["']|["']$/g, '');
-            var streamUrl = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:streamGenerateContent?alt=sse&key=' + encodeURIComponent(cleanKey);
+        // ---------- GEMINI TTS (HTTPS SSE Streaming + Web Audio API + IndexedDB Cache) ----------
+        async function streamGeminiLiveTTS(textToSpeak, cacheKey, isWord, blockId) {
+            var apiKey = getApiKey();
+            var cleanKey = String(apiKey || '').trim().replace(/^["']|["']$/g, '');
+            var url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:streamGenerateContent?alt=sse&key=' + encodeURIComponent(cleanKey);
 
-            var AudioContextClass = window.AudioContext || window.webkitAudioContext;
-            var audioCtx = new AudioContextClass({ sampleRate: 24000 });
-            if (audioCtx.state === 'suspended') {
-                await audioCtx.resume();
-            }
-
-            var abortController = new AbortController();
-            var activeSources = [];
-            window.activeSpeechState = {
-                blockId: blockId || null,
-                audioEl: null,
-                audioCtx: audioCtx,
-                ws: { close: function() { abortController.abort(); } },
-                activeSources: activeSources,
-                isPlaying: true,
-                isPaused: false
-            };
+            // 1単語の場合はTTSモデルが無音スキップするのを防ぐためプロンプトを明示
+            var promptText = isWord ? ('Bacakan kata ini dengan jelas dalam bahasa Indonesia: "' + textToSpeak + '"') : textToSpeak;
 
             var payload = {
-                contents: [{ parts: [{ text: textToSpeak }] }],
+                contents: [{ parts: [{ text: promptText }] }],
                 generationConfig: {
                     responseModalities: ["AUDIO"],
                     speechConfig: {
@@ -1876,162 +1852,156 @@
                 }
             };
 
-            var response = await fetch(streamUrl, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(payload),
-                signal: abortController.signal
-            });
-
-            if (!response.ok) {
-                try { audioCtx.close(); } catch (e) {}
-                var errDetail = await response.text();
-                try {
-                    var parsedErr = JSON.parse(errDetail);
-                    if (parsedErr.error && parsedErr.error.message) errDetail = parsedErr.error.message;
-                } catch (e) {}
-                throw new Error(translateErrorMessage(errDetail));
+            var abortController = new AbortController();
+            var AudioCtx = window.AudioContext || window.webkitAudioContext;
+            var audioCtx = new AudioCtx();
+            if (audioCtx.state === 'suspended') {
+                await audioCtx.resume();
             }
 
-            var reader = response.body.getReader();
-            var decoder = new TextDecoder('utf-8');
-            var sseBuffer = '';
-            var pcmChunks = [];
-            var sampleRate = 24000;
+            window.activeSpeechState = {
+                blockId: blockId || null,
+                audioEl: null,
+                audioCtx: audioCtx,
+                abortController: abortController,
+                isPlaying: true
+            };
+
             var nextStartTime = 0;
-            var hasStartedAudio = false;
-            var scheduledEndCount = 0;
-            var completedSourceCount = 0;
-            var isStreamDone = false;
+            var pcmChunks = [];
+            var totalSamples = 0;
+            var sampleRate = 24000;
+            var scheduledSources = [];
+            var hasStartedPlaying = false;
 
-            return new Promise(function(resolve, reject) {
-                function checkAllFinished() {
-                    if (isStreamDone && completedSourceCount >= scheduledEndCount) {
-                        if (pcmChunks.length > 0 && window.ttsPlaybackToken === myToken) {
-                            var totalLen = 0;
-                            pcmChunks.forEach(function(c) { totalLen += c.length; });
-                            var combinedPcm = new Int16Array(totalLen);
-                            var offset = 0;
-                            pcmChunks.forEach(function(c) {
-                                combinedPcm.set(c, offset);
-                                offset += c.length;
-                            });
-                            var wavBlob = pcmToWav(combinedPcm, sampleRate);
-                            saveTTSCache(cacheKey, wavBlob).then(function() {
-                                var objUrl = URL.createObjectURL(wavBlob);
-                                if (cacheKey.startsWith('word_')) {
-                                    window.ttsWordCache.set(cacheKey, objUrl);
-                                } else {
-                                    window.ttsSentenceCache.set(cacheKey, objUrl);
+            function schedulePcmChunk(int16Array, rate) {
+                if (!int16Array || int16Array.length === 0) return;
+                pcmChunks.push(int16Array);
+                totalSamples += int16Array.length;
+
+                var audioBuffer = audioCtx.createBuffer(1, int16Array.length, rate);
+                var channelData = audioBuffer.getChannelData(0);
+                for (var i = 0; i < int16Array.length; i++) {
+                    channelData[i] = int16Array[i] / 32768.0;
+                }
+
+                var source = audioCtx.createBufferSource();
+                source.buffer = audioBuffer;
+                source.playbackRate.value = window.speechRate || 0.85;
+                source.connect(audioCtx.destination);
+
+                var currentTime = audioCtx.currentTime;
+                if (nextStartTime < currentTime) {
+                    nextStartTime = currentTime + 0.02;
+                }
+                source.start(nextStartTime);
+                nextStartTime += audioBuffer.duration / (window.speechRate || 0.85);
+                scheduledSources.push(source);
+
+                if (!hasStartedPlaying) {
+                    hasStartedPlaying = true;
+                    if (blockId) updateBlockToggleUI(blockId, 'playing');
+                }
+            }
+
+            try {
+                await window.apiRateTracker.guardRateLimit();
+
+                var response = await fetch(url, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload),
+                    signal: abortController.signal
+                });
+
+                if (!response.ok) {
+                    var errText = await response.text();
+                    if (response.status === 401 || response.status === 403) {
+                        openModal('apiKeyModal', true);
+                        throw new Error('API Key認証エラー（401）です。有効なAPI Keyを設定してください。');
+                    }
+                    throw new Error(translateErrorMessage(errText || ('HTTP ' + response.status)));
+                }
+
+                var reader = response.body.getReader();
+                var decoder = new TextDecoder('utf-8');
+                var buffer = '';
+
+                while (true) {
+                    var result = await reader.read();
+                    if (result.done) break;
+                    buffer += decoder.decode(result.value, { stream: true });
+
+                    var lines = buffer.split('\n');
+                    buffer = lines.pop();
+
+                    for (var i = 0; i < lines.length; i++) {
+                        var line = lines[i].trim();
+                        if (!line.startsWith('data:')) continue;
+                        var jsonStr = line.slice(5).trim();
+                        if (!jsonStr || jsonStr === '[DONE]') continue;
+
+                        try {
+                            var parsed = JSON.parse(jsonStr);
+                            var cand = parsed.candidates && parsed.candidates[0];
+                            var parts = cand && cand.content && cand.content.parts;
+                            if (Array.isArray(parts)) {
+                                for (var p = 0; p < parts.length; p++) {
+                                    var inline = parts[p].inlineData;
+                                    if (inline && inline.data) {
+                                        if (inline.mimeType) {
+                                            var rateMatch = inline.mimeType.match(/rate=(\d+)/);
+                                            if (rateMatch) sampleRate = parseInt(rateMatch[1], 10);
+                                        }
+                                        var pcmBuf = base64ToArrayBuffer(inline.data);
+                                        var pcm16 = new Int16Array(pcmBuf);
+                                        schedulePcmChunk(pcm16, sampleRate);
+                                    }
                                 }
-                            }).catch(function() {});
-                        }
-                        try { audioCtx.close(); } catch (e) {}
-                        resolve();
+                            }
+                        } catch (parseErr) {}
                     }
                 }
 
-                function processJsonEvent(jsonStr) {
-                    if (!jsonStr || jsonStr === '[DONE]') return;
-                    try {
-                        var msg = JSON.parse(jsonStr);
-                        var parts = msg.candidates && msg.candidates[0] && msg.candidates[0].content && msg.candidates[0].content.parts;
-                        if (!Array.isArray(parts)) return;
-
-                        for (var i = 0; i < parts.length; i++) {
-                            var part = parts[i];
-                            if (part.inlineData && part.inlineData.data) {
-                                if (part.inlineData.mimeType) {
-                                    var rateMatch = part.inlineData.mimeType.match(/rate=(\d+)/);
-                                    if (rateMatch) sampleRate = parseInt(rateMatch[1], 10);
-                                }
-
-                                var pcmBuffer = base64ToArrayBuffer(part.inlineData.data);
-                                var pcm16 = new Int16Array(pcmBuffer);
-                                pcmChunks.push(pcm16);
-
-                                var float32 = new Float32Array(pcm16.length);
-                                for (var s = 0; s < pcm16.length; s++) {
-                                    float32[s] = pcm16[s] / 32768.0;
-                                }
-
-                                var audioBuffer = audioCtx.createBuffer(1, float32.length, sampleRate);
-                                audioBuffer.getChannelData(0).set(float32);
-
-                                var source = audioCtx.createBufferSource();
-                                source.buffer = audioBuffer;
-                                var rate = window.speechRate || 0.85;
-                                source.playbackRate.value = rate;
-                                source.connect(audioCtx.destination);
-
-                                var now = audioCtx.currentTime;
-                                if (nextStartTime < now) {
-                                    nextStartTime = now + 0.02;
-                                }
-                                source.start(nextStartTime);
-                                nextStartTime += (audioBuffer.duration / rate);
-
-                                activeSources.push(source);
-                                scheduledEndCount++;
-
-                                if (!hasStartedAudio) {
-                                    hasStartedAudio = true;
-                                    if (blockId) updateBlockToggleUI(blockId, 'playing');
-                                }
-
-                                source.onended = function() {
-                                    completedSourceCount++;
-                                    checkAllFinished();
-                                };
-                            }
-                        }
-                    } catch (e) {}
+                // 全チャンクを結合してIndexedDBへWAVキャッシュ保存
+                if (totalSamples > 0) {
+                    var mergedPcm = new Int16Array(totalSamples);
+                    var offset = 0;
+                    for (var c = 0; c < pcmChunks.length; c++) {
+                        mergedPcm.set(pcmChunks[c], offset);
+                        offset += pcmChunks[c].length;
+                    }
+                    var wavBlob = pcmToWav(mergedPcm, sampleRate);
+                    await saveTTSCache(cacheKey, wavBlob);
+                    var cachedUrl = URL.createObjectURL(wavBlob);
+                    if (isWord) {
+                        window.ttsWordCache.set(cacheKey, cachedUrl);
+                    } else {
+                        window.ttsSentenceCache.set(cacheKey, cachedUrl);
+                    }
+                } else {
+                    throw new Error('音声データが返されませんでした');
                 }
 
-                (async function readLoop() {
-                    try {
-                        while (true) {
-                            if (window.ttsPlaybackToken !== myToken) {
-                                try { reader.cancel(); } catch (e) {}
-                                return;
-                            }
-                            var result = await reader.read();
-                            if (result.done) break;
-
-                            sseBuffer += decoder.decode(result.value, { stream: true });
-                            var lines = sseBuffer.split(/\r?\n/);
-                            sseBuffer = lines.pop() || '';
-
-                            for (var l = 0; l < lines.length; l++) {
-                                var line = lines[l].trim();
-                                if (line.startsWith('data:')) {
-                                    processJsonEvent(line.slice(5).trim());
-                                }
-                            }
-                        }
-
-                        if (sseBuffer.trim().startsWith('data:')) {
-                            processJsonEvent(sseBuffer.trim().slice(5).trim());
-                        }
-
-                        if (!hasStartedAudio) {
-                            try { audioCtx.close(); } catch (e) {}
-                            reject(new Error('Gemini TTS (Iapetus) 音声データの生成に失敗しました'));
-                            return;
-                        }
-
-                        isStreamDone = true;
-                        checkAllFinished();
-                    } catch (readErr) {
-                        if (window.ttsPlaybackToken !== myToken) return;
+                // 最後のチャンク再生終了まで待機してUIリセット
+                var remainingMs = Math.max(0, (nextStartTime - audioCtx.currentTime) * 1000) + 100;
+                setTimeout(function() {
+                    if (window.activeSpeechState.audioCtx === audioCtx) {
+                        if (blockId) updateBlockToggleUI(blockId, 'stopped');
                         try { audioCtx.close(); } catch (e) {}
-                        reject(readErr);
+                        window.activeSpeechState = { blockId: null, audioEl: null, audioCtx: null, abortController: null, isPlaying: false };
                     }
-                })();
-            });
+                }, remainingMs);
+
+            } catch (err) {
+                if (err.name === 'AbortError') return;
+                if (blockId) updateBlockToggleUI(blockId, 'stopped');
+                try { audioCtx.close(); } catch (e) {}
+                window.activeSpeechState = { blockId: null, audioEl: null, audioCtx: null, abortController: null, isPlaying: false };
+                throw err;
+            }
         }
 
-        // ---------- GEMINI TTS (Cache First -> HTTPS SSE Streaming | Voice: Iapetus | Cache: SuaraTeksTTSCacheDB) ----------
         async function speakSentenceGeminiTTS(textToSpeak, blockId) {
             var apiKey = getApiKey();
             if (!apiKey) {
@@ -2054,15 +2024,13 @@
                         return;
                     }
                 } else if (window.activeSpeechState.audioCtx) {
-                    if (window.activeSpeechState.isPaused) {
+                    if (window.activeSpeechState.audioCtx.state === 'suspended') {
                         await window.activeSpeechState.audioCtx.resume();
-                        window.activeSpeechState.isPaused = false;
                         window.activeSpeechState.isPlaying = true;
                         updateBlockToggleUI(blockId, 'playing');
                         return;
-                    } else {
+                    } else if (window.activeSpeechState.audioCtx.state === 'running') {
                         await window.activeSpeechState.audioCtx.suspend();
-                        window.activeSpeechState.isPaused = true;
                         window.activeSpeechState.isPlaying = false;
                         updateBlockToggleUI(blockId, 'paused');
                         return;
@@ -2071,64 +2039,54 @@
             }
 
             stopAllSpeech();
-            var myToken = window.ttsPlaybackToken;
 
-            var cleanText = String(textToSpeak || '').trim();
-            if (!cleanText) return;
-            var cacheKey = 'sentence_iapetus_' + cleanText;
+            var audioUrl = null;
+            var cacheKey = 'sentence_iapetus_' + String(textToSpeak || '').trim();
 
-            if (blockId) updateBlockToggleUI(blockId, 'loading');
-
-            try {
-                var cachedUrl = window.ttsSentenceCache.get(cacheKey) || null;
-                if (!cachedUrl) {
-                    var cachedBlob = await getTTSCache(cacheKey);
-                    if (cachedBlob) {
-                        cachedUrl = URL.createObjectURL(cachedBlob);
-                        window.ttsSentenceCache.set(cacheKey, cachedUrl);
-                    }
+            // 1. Check In-Memory Map
+            if (window.ttsSentenceCache.has(cacheKey)) {
+                audioUrl = window.ttsSentenceCache.get(cacheKey);
+            } else {
+                if (blockId) updateBlockToggleUI(blockId, 'loading');
+                // 2. Check IndexedDB Audio Store (SuaraTeksTTSCacheDB)
+                var cachedBlob = await getTTSCache(cacheKey);
+                if (cachedBlob) {
+                    audioUrl = URL.createObjectURL(cachedBlob);
+                    window.ttsSentenceCache.set(cacheKey, audioUrl);
                 }
+            }
 
-                if (window.ttsPlaybackToken !== myToken) return;
+            // キャッシュがあれば即座にAudio要素で再生
+            if (audioUrl) {
+                var audio = new Audio(audioUrl);
+                audio.playbackRate = window.speechRate || 0.85;
+                window.activeSpeechState = { blockId: blockId || null, audioEl: audio, audioCtx: null, abortController: null, isPlaying: true };
+                if (blockId) updateBlockToggleUI(blockId, 'playing');
 
-                if (cachedUrl) {
-                    await new Promise(function(resolve, reject) {
-                        var audio = new Audio(cachedUrl);
-                        audio.playbackRate = window.speechRate || 0.85;
-
-                        window.activeSpeechState = {
-                            blockId: blockId || null,
-                            audioEl: audio,
-                            audioCtx: null,
-                            ws: null,
-                            isPlaying: true,
-                            isPaused: false
-                        };
-                        if (blockId) updateBlockToggleUI(blockId, 'playing');
-
-                        audio.onended = function() { resolve(); };
-                        audio.onerror = function() { reject(new Error('音声の再生中にエラーが発生しました')); };
-                        audio.play().catch(reject);
-                    });
-                } else {
-                    await streamGeminiLiveTTS(cleanText, blockId, cacheKey, myToken);
-                }
-
-                if (window.ttsPlaybackToken === myToken) {
+                audio.onended = function() {
                     if (blockId) updateBlockToggleUI(blockId, 'stopped');
-                    window.activeSpeechState = { blockId: null, audioEl: null, audioCtx: null, ws: null, isPlaying: false, isPaused: false };
-                }
+                    window.activeSpeechState = { blockId: null, audioEl: null, audioCtx: null, abortController: null, isPlaying: false };
+                };
+                audio.onerror = function() {
+                    if (blockId) updateBlockToggleUI(blockId, 'stopped');
+                    window.activeSpeechState = { blockId: null, audioEl: null, audioCtx: null, abortController: null, isPlaying: false };
+                };
+                await audio.play();
+                return;
+            }
+
+            // 3. キャッシュがない場合は爆速SSEストリーミング再生＋キャッシュ保存
+            try {
+                await streamGeminiLiveTTS(textToSpeak, cacheKey, false, blockId);
             } catch (ttsErr) {
-                if (window.ttsPlaybackToken !== myToken) return;
-                console.warn('Gemini TTS sentence error:', ttsErr);
-                if (blockId) updateBlockToggleUI(blockId, 'stopped');
-                window.activeSpeechState = { blockId: null, audioEl: null, audioCtx: null, ws: null, isPlaying: false, isPaused: false };
+                console.warn('Gemini SSE TTS sentence error:', ttsErr);
                 showToast('音声生成エラー: ' + translateErrorMessage(ttsErr.message), 'error');
             }
         }
 
         async function speakWordGeminiTTS(wordText) {
             var rawWord = String(wordText || '').trim();
+            // 単語前後の記号やカンマ・ピリオドを除去
             var cleanWord = rawWord.replace(/^[^\w-']+|[^\w-']+$|\?/g, '');
             if (!cleanWord) cleanWord = rawWord;
             if (!cleanWord) return;
@@ -2140,51 +2098,47 @@
                 return;
             }
 
+            // 再生中のナレーション等を安全に停止
             stopAllSpeech();
-            var myToken = window.ttsPlaybackToken;
 
+            var audioUrl = null;
             var cacheKey = 'word_iapetus_' + cleanWord.toLowerCase();
 
+            // 1. Check In-Memory Cache
+            if (window.ttsWordCache.has(cacheKey)) {
+                audioUrl = window.ttsWordCache.get(cacheKey);
+            } else {
+                // 2. Check IndexedDB Persistent Cache (SuaraTeksTTSCacheDB)
+                var cachedBlob = await getTTSCache(cacheKey);
+                if (cachedBlob) {
+                    audioUrl = URL.createObjectURL(cachedBlob);
+                    window.ttsWordCache.set(cacheKey, audioUrl);
+                }
+            }
+
+            if (audioUrl) {
+                try {
+                    var audio = new Audio(audioUrl);
+                    audio.playbackRate = window.speechRate || 0.85;
+                    window.activeSpeechState = { blockId: null, audioEl: audio, audioCtx: null, abortController: null, isPlaying: true };
+                    audio.onended = function() {
+                        window.activeSpeechState = { blockId: null, audioEl: null, audioCtx: null, abortController: null, isPlaying: false };
+                    };
+                    audio.onerror = function() {
+                        window.activeSpeechState = { blockId: null, audioEl: null, audioCtx: null, abortController: null, isPlaying: false };
+                    };
+                    await audio.play();
+                } catch (playErr) {
+                    window.activeSpeechState = { blockId: null, audioEl: null, audioCtx: null, abortController: null, isPlaying: false };
+                }
+                return;
+            }
+
+            // 3. キャッシュがない場合は爆速SSEストリーミング再生＋キャッシュ保存
             try {
-                var cachedUrl = window.ttsWordCache.get(cacheKey) || null;
-                if (!cachedUrl) {
-                    var cachedBlob = await getTTSCache(cacheKey);
-                    if (cachedBlob) {
-                        cachedUrl = URL.createObjectURL(cachedBlob);
-                        window.ttsWordCache.set(cacheKey, cachedUrl);
-                    }
-                }
-
-                if (window.ttsPlaybackToken !== myToken) return;
-
-                if (cachedUrl) {
-                    await new Promise(function(resolve, reject) {
-                        var audio = new Audio(cachedUrl);
-                        audio.playbackRate = window.speechRate || 0.85;
-                        window.activeSpeechState = {
-                            blockId: null,
-                            audioEl: audio,
-                            audioCtx: null,
-                            ws: null,
-                            isPlaying: true,
-                            isPaused: false
-                        };
-
-                        audio.onended = function() { resolve(); };
-                        audio.onerror = function() { reject(new Error('音声の再生中にエラーが発生しました')); };
-                        audio.play().catch(reject);
-                    });
-                } else {
-                    await streamGeminiLiveTTS(cleanWord, null, cacheKey, myToken);
-                }
-
-                if (window.ttsPlaybackToken === myToken) {
-                    window.activeSpeechState = { blockId: null, audioEl: null, audioCtx: null, ws: null, isPlaying: false, isPaused: false };
-                }
+                await streamGeminiLiveTTS(cleanWord, cacheKey, true, null);
             } catch (wordErr) {
-                if (window.ttsPlaybackToken !== myToken) return;
-                console.warn('Gemini word TTS error:', wordErr);
-                window.activeSpeechState = { blockId: null, audioEl: null, audioCtx: null, ws: null, isPlaying: false, isPaused: false };
+                console.warn('Gemini word SSE TTS error:', wordErr);
                 showToast('単語音声生成エラー: ' + translateErrorMessage(wordErr.message), 'error');
             }
         }
@@ -2193,6 +2147,7 @@
         function handleWordInteraction(event, blockId, wordIndex) {
             if (event) event.stopPropagation();
 
+            // RULE: 再生中にワンタップされた場合は即座にナレーションを一時停止
             if (window.activeSpeechState.isPlaying) {
                 stopAllSpeech();
                 if (window.wordClickTimer) {
@@ -2222,6 +2177,7 @@
             var targetKey = blockId + '_' + wordIndex;
 
             if (now - window.lastWordClickTime < 280 && window.lastWordClickTarget === targetKey) {
+                // DOUBLE TAP: 該当単語の位置から文末までをジャンプ再生
                 if (window.wordClickTimer) {
                     clearTimeout(window.wordClickTimer);
                     window.wordClickTimer = null;
@@ -2234,6 +2190,7 @@
                     speakSentenceGeminiTTS(remainingText, blockId);
                 }
             } else {
+                // SINGLE TAP: ナレーション未実行時でもエラー表示なしで即座に単語を再生
                 window.lastWordClickTime = now;
                 window.lastWordClickTarget = targetKey;
 
