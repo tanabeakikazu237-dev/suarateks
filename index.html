@@ -349,9 +349,15 @@
 
         // Live API candidate models ordered from newest to fallback (avoids Code 1008 model mismatch)
         const LIVE_MODEL_CANDIDATES = [
-            "models/gemini-4-live",
+            "models/gemini-2.5-flash-native-audio-preview-12-2025",
+            "models/gemini-live-2.5-flash-preview",
             "models/gemini-3.8-live",
-            "models/gemini-2.5-flash-native-audio-preview-12-2025"
+            "models/gemini-4-live"
+        ];
+
+        const REST_TTS_MODEL_CANDIDATES = [
+            "gemini-2.5-flash",
+            "gemini-3.8-flash-tts"
         ];
 
         const INDO_STOP_WORDS = new Set([
@@ -747,7 +753,13 @@
                         if (!settled) {
                             settled = true;
                             clearTimeout(timeoutId);
-                            reject(new Error('Live API接続が切断されました (Model: ' + modelName + ', Code: ' + ev.code + ')'));
+                            var reasonText = ev.reason ? String(ev.reason) : '理由なし';
+                            console.warn('[LiveTTS] WebSocket closed before setupComplete', {
+                                model: modelName,
+                                code: ev.code,
+                                reason: reasonText
+                            });
+                            reject(new Error('Live API接続が切断されました (Model: ' + modelName + ', Code: ' + ev.code + ', Reason: ' + reasonText + ')'));
                         }
                     };
                 });
@@ -757,6 +769,11 @@
                 if (this.ws && this.ws.readyState === WebSocket.OPEN && this.isSetupComplete) {
                     this.resetIdleTimer();
                     return;
+                }
+
+                // If previous socket is closing/closed or setup failed, reset cleanly before connecting
+                if (this.ws && this.ws.readyState !== WebSocket.OPEN) {
+                    this.closeWebSocket();
                 }
 
                 if (this.setupPromise) {
@@ -777,6 +794,9 @@
                             return;
                         } catch (err) {
                             lastErr = err;
+                            if (this.preferredModel === candidates[i]) {
+                                this.preferredModel = null;
+                            }
                         }
                     }
                     this.setupPromise = null;
@@ -916,6 +936,80 @@
                 source.start(0);
             }
 
+            async speakViaRestFallback(apiKey, speechText, cacheKey, isWord, reqId) {
+                var cleanKey = String(apiKey || '').trim();
+                var lastErr = null;
+
+                for (var m = 0; m < REST_TTS_MODEL_CANDIDATES.length; m++) {
+                    if (reqId !== this.currentRequestId) return;
+                    var modelName = REST_TTS_MODEL_CANDIDATES[m];
+                    var url = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(modelName) + ':generateContent?key=' + encodeURIComponent(cleanKey);
+
+                    var payload = {
+                        contents: [{
+                            role: "user",
+                            parts: [{
+                                text: "Read the following Indonesian text aloud clearly and naturally. Do not add any extra words:\n" + speechText
+                            }]
+                        }],
+                        generationConfig: {
+                            responseModalities: ["AUDIO"],
+                            speechConfig: {
+                                voiceConfig: {
+                                    prebuiltVoiceConfig: {
+                                        voiceName: "Puck"
+                                    }
+                                }
+                            }
+                        }
+                    };
+
+                    try {
+                        await window.apiRateTracker.guardRateLimit();
+                        var res = await fetch(url, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify(payload)
+                        });
+                        if (!res.ok) {
+                            var errBody = await res.text();
+                            throw new Error('REST TTS (' + modelName + ') HTTP ' + res.status + ': ' + errBody);
+                        }
+                        var data = await res.json();
+                        var parts = (data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) || [];
+                        var audioPart = parts.find(function(p) { return p.inlineData && p.inlineData.data; });
+                        if (!audioPart) {
+                            throw new Error('REST TTS (' + modelName + ') に音声データが含まれていません');
+                        }
+
+                        var mimeType = audioPart.inlineData.mimeType || 'audio/L16;rate=24000';
+                        var rateMatch = mimeType.match(/rate=(\d+)/);
+                        var sampleRate = rateMatch ? parseInt(rateMatch[1], 10) : 24000;
+
+                        var pcmBuffer = base64ToArrayBuffer(audioPart.inlineData.data);
+                        var pcm16 = new Int16Array(pcmBuffer);
+                        var wavBlob = pcmToWav(pcm16, sampleRate);
+
+                        if (reqId !== this.currentRequestId) return;
+
+                        await dbPutTtsCache(cacheKey, wavBlob, isWord);
+
+                        var ctx = this.ensureAudioContext();
+                        var arrayBuf = await wavBlob.arrayBuffer();
+                        var decodedBuf = await ctx.decodeAudioData(arrayBuf);
+                        if (reqId !== this.currentRequestId) return;
+
+                        this.memoryBufferCache.set(cacheKey, decodedBuf);
+                        this.playAudioBufferDirect(decodedBuf, reqId);
+                        return;
+                    } catch (err) {
+                        lastErr = err;
+                    }
+                }
+
+                throw lastErr || new Error('音声生成フォールバックに失敗しました');
+            }
+
             async speak(text, options) {
                 var isWord = Boolean(options && options.isWord);
                 var blockId = (options && options.blockId) || null;
@@ -1003,10 +1097,16 @@
 
                     this.ws.send(JSON.stringify(clientContentMsg));
                 } catch (err) {
-                    console.error('[LiveTTS] Streaming error:', err);
+                    console.warn('[LiveTTS] Live WebSocket unavailable, trying REST TTS fallback:', err);
                     if (reqId === this.currentRequestId) {
-                        this.stopPlayback();
-                        showToast('音声ストリーミングエラー: ' + translateErrorMessage(err.message), 'error');
+                        try {
+                            await this.speakViaRestFallback(apiKey, speechText, cacheKey, isWord, reqId);
+                        } catch (fallbackErr) {
+                            if (reqId === this.currentRequestId) {
+                                this.stopPlayback();
+                                showToast('音声生成エラー: ' + translateErrorMessage(fallbackErr.message), 'error');
+                            }
+                        }
                     }
                 }
             }
@@ -1021,6 +1121,288 @@
         }
 
         window.liveTtsEngine = new GeminiLiveStreamingTTS();
+
+        // ---------- Detailed Error Diagnostics & Live API Setup Stabilization ----------
+        (function enhanceLiveTtsDiagnostics() {
+            var engine = window.liveTtsEngine;
+            if (!engine) return;
+
+            engine.lastDiagnostics = [];
+
+            engine.recordDiagnostic = function(entry) {
+                var fullEntry = Object.assign({
+                    at: new Date().toISOString(),
+                    online: navigator.onLine
+                }, entry);
+                this.lastDiagnostics.push(fullEntry);
+                if (this.lastDiagnostics.length > 30) {
+                    this.lastDiagnostics.shift();
+                }
+                return fullEntry;
+            };
+
+            engine.buildSetupMessage = function(modelName, includeVoiceConfig) {
+                var genConfig = {
+                    responseModalities: ["AUDIO"]
+                };
+                if (includeVoiceConfig) {
+                    genConfig.speechConfig = {
+                        voiceConfig: {
+                            prebuiltVoiceConfig: {
+                                voiceName: "Puck"
+                            }
+                        }
+                    };
+                }
+                return {
+                    setup: {
+                        model: modelName,
+                        generationConfig: genConfig,
+                        systemInstruction: {
+                            parts: [{
+                                text: "You are a pure Text-to-Speech engine for Indonesian language learning. Read the exact Indonesian text provided by the user aloud clearly and naturally. Do NOT reply, do NOT translate, do NOT explain, and do NOT add any extra words."
+                            }]
+                        }
+                    }
+                };
+            };
+
+            engine.tryConnectWithModelConfig = function(apiKey, modelName, includeVoiceConfig) {
+                var self = this;
+                return new Promise(function(resolve, reject) {
+                    var startedAt = Date.now();
+                    var variantLabel = includeVoiceConfig ? 'with-speechConfig(Puck)' : 'audio-only(no-speechConfig)';
+                    var wsUrl = 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=' + encodeURIComponent(apiKey);
+                    var ws;
+                    var lastServerMessage = null;
+
+                    try {
+                        ws = new WebSocket(wsUrl);
+                    } catch (e) {
+                        var ctorDiag = self.recordDiagnostic({
+                            model: modelName,
+                            variant: variantLabel,
+                            stage: 'WebSocket_ctor',
+                            error: e && e.message ? e.message : String(e),
+                            elapsedMs: Date.now() - startedAt
+                        });
+                        reject(new Error('[' + modelName + ' / ' + variantLabel + '] WebSocket生成失敗: ' + ctorDiag.error));
+                        return;
+                    }
+
+                    var settled = false;
+                    var timeoutId = setTimeout(function() {
+                        if (!settled) {
+                            settled = true;
+                            try { ws.close(1000, 'client-timeout'); } catch (e) {}
+                            var diag = self.recordDiagnostic({
+                                model: modelName,
+                                variant: variantLabel,
+                                stage: 'setup_timeout',
+                                lastServerMessage: lastServerMessage,
+                                elapsedMs: Date.now() - startedAt
+                            });
+                            reject(new Error('[' + modelName + ' / ' + variantLabel + '] setupComplete待ちタイムアウト (' + diag.elapsedMs + 'ms, lastMsg=' + JSON.stringify(lastServerMessage) + ')'));
+                        }
+                    }, 8000);
+
+                    ws.onopen = function() {
+                        var setupMsg = self.buildSetupMessage(modelName, includeVoiceConfig);
+                        self.recordDiagnostic({
+                            model: modelName,
+                            variant: variantLabel,
+                            stage: 'ws_open_sent_setup',
+                            elapsedMs: Date.now() - startedAt
+                        });
+                        ws.send(JSON.stringify(setupMsg));
+                    };
+
+                    ws.onmessage = async function(event) {
+                        try {
+                            var rawData = event.data instanceof Blob ? await event.data.text() : event.data;
+                            var msg;
+                            try {
+                                msg = JSON.parse(rawData);
+                            } catch (jsonErr) {
+                                msg = { rawText: String(rawData).slice(0, 500) };
+                            }
+                            lastServerMessage = msg;
+
+                            if (msg.error) {
+                                self.recordDiagnostic({
+                                    model: modelName,
+                                    variant: variantLabel,
+                                    stage: 'server_error_payload',
+                                    serverError: msg.error,
+                                    elapsedMs: Date.now() - startedAt
+                                });
+                            }
+
+                            if (msg.setupComplete && !settled) {
+                                settled = true;
+                                clearTimeout(timeoutId);
+                                self.ws = ws;
+                                self.preferredModel = modelName;
+                                self.preferredVoiceConfig = includeVoiceConfig;
+                                self.isSetupComplete = true;
+                                self.setupPromise = null;
+                                self.updateWsBadge('connected');
+                                self.resetIdleTimer();
+
+                                self.recordDiagnostic({
+                                    model: modelName,
+                                    variant: variantLabel,
+                                    stage: 'setup_complete',
+                                    elapsedMs: Date.now() - startedAt
+                                });
+
+                                ws.onmessage = async function(ev2) {
+                                    try {
+                                        var d2 = ev2.data instanceof Blob ? await ev2.data.text() : ev2.data;
+                                        var m2 = JSON.parse(d2);
+                                        if (m2.error) {
+                                            console.error('[LiveTTS] Runtime server error:', m2.error);
+                                            showToast('Liveサーバーエラー: ' + (m2.error.message || JSON.stringify(m2.error)), 'error');
+                                        }
+                                        if (m2.serverContent) {
+                                            self.handleServerContent(m2.serverContent);
+                                        }
+                                    } catch (e2) {
+                                        console.error('[LiveTTS] Runtime message parse error:', e2);
+                                    }
+                                };
+
+                                ws.onerror = function(errEv) {
+                                    console.error('[LiveTTS] Active WebSocket error event:', {
+                                        model: modelName,
+                                        variant: variantLabel,
+                                        readyState: ws.readyState,
+                                        event: errEv
+                                    });
+                                    self.closeWebSocket();
+                                };
+
+                                ws.onclose = function(ev2) {
+                                    var decodedReason2 = '';
+                                    try { decodedReason2 = decodeURIComponent(ev2.reason || ''); } catch (rErr) { decodedReason2 = ev2.reason || ''; }
+                                    console.warn('[LiveTTS] Active WebSocket closed:', {
+                                        model: modelName,
+                                        variant: variantLabel,
+                                        code: ev2.code,
+                                        reason: decodedReason2,
+                                        wasClean: ev2.wasClean
+                                    });
+                                    self.ws = null;
+                                    self.isSetupComplete = false;
+                                    self.setupPromise = null;
+                                    self.updateWsBadge('disconnected');
+                                };
+
+                                resolve();
+                                return;
+                            }
+                        } catch (parseErr) {
+                            console.error('[LiveTTS] onmessage handler exception:', parseErr);
+                        }
+                    };
+
+                    ws.onerror = function(errEv) {
+                        if (!settled) {
+                            settled = true;
+                            clearTimeout(timeoutId);
+                            var diag = self.recordDiagnostic({
+                                model: modelName,
+                                variant: variantLabel,
+                                stage: 'ws_error_before_setup',
+                                readyState: ws.readyState,
+                                lastServerMessage: lastServerMessage,
+                                elapsedMs: Date.now() - startedAt
+                            });
+                            reject(new Error('[' + modelName + ' / ' + variantLabel + '] ws.onerror発生 (readyState=' + ws.readyState + ', lastMsg=' + JSON.stringify(lastServerMessage) + ', ' + diag.elapsedMs + 'ms)'));
+                        }
+                    };
+
+                    ws.onclose = function(ev) {
+                        if (!settled) {
+                            settled = true;
+                            clearTimeout(timeoutId);
+                            var reasonStr = '';
+                            try { reasonStr = decodeURIComponent(ev.reason || ''); } catch (e) { reasonStr = ev.reason || ''; }
+                            var diag = self.recordDiagnostic({
+                                model: modelName,
+                                variant: variantLabel,
+                                stage: 'ws_close_before_setup',
+                                code: ev.code,
+                                reason: reasonStr || '(empty reason)',
+                                wasClean: ev.wasClean,
+                                lastServerMessage: lastServerMessage,
+                                elapsedMs: Date.now() - startedAt
+                            });
+                            reject(new Error('[' + modelName + ' / ' + variantLabel + '] 切断 Code=' + ev.code + ', Reason="' + (reasonStr || '(空)') + '", Clean=' + ev.wasClean + ', ServerMsg=' + JSON.stringify(lastServerMessage)));
+                        }
+                    };
+                });
+            };
+
+            engine.tryConnectWithModel = function(apiKey, modelName) {
+                var self = this;
+                return (async function() {
+                    try {
+                        await self.tryConnectWithModelConfig(apiKey, modelName, true);
+                    } catch (errWithVoice) {
+                        // If rejected on setup, also test without speechConfig to isolate voiceConfig vs model/auth/quota
+                        try {
+                            await self.tryConnectWithModelConfig(apiKey, modelName, false);
+                        } catch (errWithoutVoice) {
+                            throw new Error(errWithVoice.message + ' || [no-speechConfig] ' + errWithoutVoice.message);
+                        }
+                    }
+                })();
+            };
+
+            engine.connectLiveSession = async function(apiKey) {
+                if (this.ws && this.ws.readyState === WebSocket.OPEN && this.isSetupComplete) {
+                    this.resetIdleTimer();
+                    return;
+                }
+
+                if (this.setupPromise) {
+                    return this.setupPromise;
+                }
+
+                this.updateWsBadge('connecting');
+                this.lastDiagnostics = [];
+
+                var candidates = this.preferredModel
+                    ? [this.preferredModel].concat(LIVE_MODEL_CANDIDATES.filter(function(m) { return m !== this.preferredModel; }.bind(this)))
+                    : LIVE_MODEL_CANDIDATES;
+
+                var self = this;
+                this.setupPromise = (async function() {
+                    var attemptErrors = [];
+                    for (var i = 0; i < candidates.length; i++) {
+                        try {
+                            await self.tryConnectWithModel(apiKey, candidates[i]);
+                            return;
+                        } catch (err) {
+                            attemptErrors.push(err.message);
+                        }
+                    }
+                    self.setupPromise = null;
+                    self.updateWsBadge('disconnected');
+
+                    var detailSummary = attemptErrors.join(' \n ');
+                    console.group('[LiveTTS] 全Liveモデル接続失敗の詳細診断');
+                    console.error(detailSummary);
+                    console.table(self.lastDiagnostics);
+                    console.groupEnd();
+
+                    throw new Error('Live接続失敗（全' + candidates.length + '候補）: ' + attemptErrors.join(' / '));
+                })();
+
+                return this.setupPromise;
+            };
+        })();
 
         // ---------- Network & App State ----------
         window.addEventListener('online', updateOnlineStatus);
