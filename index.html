@@ -5,13 +5,26 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <title>SuaraTeks ID Pro</title>
 
+    <!-- Mobile & PWA Metadata -->
     <meta name="mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <meta name="apple-mobile-web-app-title" content="SuaraTeks">
     <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🎙️</text></svg>">
-    <link rel="apple-touch-icon" href="https://cdn-icons-png.flaticon.com/512/2991/2991148.png">
 
+    <!-- Suppress Tailwind production CDN warning cleanly while keeping Tailwind styling active -->
+    <script>
+        (function() {
+            var origWarn = console.warn;
+            console.warn = function() {
+                var args = Array.prototype.slice.call(arguments);
+                if (args[0] && String(args[0]).includes('cdn.tailwindcss.com should not be used in production')) {
+                    return;
+                }
+                origWarn.apply(console, args);
+            };
+        })();
+    </script>
     <script src="https://cdn.tailwindcss.com"></script>
     <script>
         tailwind.config = {
@@ -25,6 +38,7 @@
         };
     </script>
 
+    <!-- Icons & Fonts -->
     <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" rel="stylesheet">
     <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
     
@@ -33,11 +47,13 @@
         .dynamic-text-indo { font-size: var(--transcript-font-size, 20px); line-height: 1.4; }
         .dynamic-text-ja { font-size: calc(var(--transcript-font-size, 20px) * 0.85); line-height: 1.4; }
         
+        /* 3D Flashcard Flip Styles */
         .perspective-1000 { perspective: 1000px; }
         .transform-style-3d { transform-style: preserve-3d; transition: transform 0.6s cubic-bezier(0.4, 0, 0.2, 1); }
         .backface-hidden { backface-visibility: hidden; -webkit-backface-visibility: hidden; }
         .rotate-y-180 { transform: rotateY(180deg); }
 
+        /* Word Clickable & Playback Visual Feedback */
         .word-clickable { cursor: pointer; border-bottom: 1.5px dotted #94a3b8; transition: all 0.15s; display: inline-block; padding: 0 1px; }
         .word-clickable:hover { color: #e70011; border-bottom-color: #e70011; background-color: rgba(231, 0, 17, 0.08); border-radius: 3px; }
         .word-loading { color: #d97706 !important; border-bottom-color: #d97706 !important; background-color: rgba(245, 158, 11, 0.15) !important; border-radius: 3px; animation: pulseWord 0.8s infinite; }
@@ -49,8 +65,6 @@
         }
 
         .search-highlight { background-color: #fef08a; color: #854d0e; font-weight: bold; padding: 0 2px; border-radius: 2px; }
-
-        .dropzone-active { border-color: #e70011 !important; background-color: rgba(231, 0, 17, 0.05) !important; }
         .no-wrap-tab { whitespace: nowrap !important; word-break: keep-all !important; flex-shrink: 0 !important; }
         .hide-scrollbar::-webkit-scrollbar { display: none; }
         .hide-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
@@ -58,13 +72,14 @@
 </head>
 <body class="bg-slate-100 dark:bg-slate-900 text-slate-800 dark:text-slate-100 h-[100dvh] flex flex-col font-sans overflow-hidden">
 
+    <!-- Toast Notification Container -->
     <div id="toastContainer" class="fixed top-4 right-4 z-50 flex flex-col gap-2 pointer-events-none max-w-sm"></div>
 
+    <!-- Top Header -->
     <header class="bg-white dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 px-3 py-2 flex items-center justify-between shrink-0 gap-2 overflow-hidden">
         <h1 class="font-extrabold text-xs sm:text-sm flex items-center gap-1.5 shrink-0 truncate">
             <span class="w-2.5 h-2.5 rounded-full bg-red-600 inline-block shrink-0"></span>
             <span class="truncate">SuaraTeks<span class="text-red-600">ID</span> Pro</span>
-            <span class="text-[9px] text-slate-400 font-normal shrink-0">v7.0 (Live Stream TTS)</span>
             <span id="offlineBadge" class="hidden text-[9px] bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-200 px-1 py-0.5 rounded font-bold shrink-0"><i class="fa-solid fa-wifi-slash"></i> オフライン</span>
         </h1>
         <div class="flex items-center gap-1.5 shrink-0 min-w-0">
@@ -79,17 +94,20 @@
         </div>
     </header>
 
+    <!-- Mobile Navigation Tabs -->
     <div class="md:hidden bg-slate-200 dark:bg-slate-800 p-1 flex items-center gap-1 shrink-0 border-b border-slate-300 dark:border-slate-700 text-xs font-bold">
-        <button id="btnMobSetup" onclick="switchMobileTab('setup')" class="flex-1 py-1.5 text-center bg-white dark:bg-slate-700 rounded shadow-sm text-slate-800 dark:text-slate-100">設定・音源</button>
+        <button id="btnMobSetup" onclick="switchMobileTab('setup')" class="flex-1 py-1.5 text-center bg-white dark:bg-slate-700 rounded shadow-sm text-slate-800 dark:text-slate-100">設定・解析</button>
         <button id="btnMobTranscript" onclick="switchMobileTab('transcript')" class="flex-1 py-1.5 text-center text-slate-600 dark:text-slate-400">本文</button>
         <button id="btnMobVocab" onclick="switchMobileTab('vocab')" class="flex-1 py-1.5 text-center text-slate-600 dark:text-slate-400">単語帳</button>
     </div>
 
+    <!-- Main Workspace -->
     <div class="flex-1 flex overflow-hidden p-2 sm:p-3 gap-3 max-w-7xl mx-auto w-full min-h-0">
 
         <!-- Left Setup Panel -->
         <div id="panelSetup" class="w-full md:w-80 flex flex-col gap-2.5 shrink-0 overflow-y-auto">
             
+            <!-- Display & Speech Settings -->
             <div class="bg-white dark:bg-slate-800 p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm space-y-2 shrink-0">
                 <h3 class="font-extrabold text-xs text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
                     <i class="fa-solid fa-sliders text-red-600"></i> 表示・音声調整
@@ -121,7 +139,7 @@
 
                 <div class="space-y-1 bg-slate-50 dark:bg-slate-900/60 p-1.5 rounded-lg border border-slate-200/60 dark:border-slate-700/60">
                     <div class="flex items-center justify-between text-[10px] font-bold text-slate-600 dark:text-slate-300">
-                        <span><i class="fa-solid fa-bolt text-amber-500 mr-1"></i>高速ストリーミングTTS</span>
+                        <span><i class="fa-solid fa-bolt text-amber-500 mr-1"></i>ストリーミングTTS</span>
                         <span class="text-emerald-600 font-extrabold">Live API (Puck)</span>
                     </div>
                     <div class="flex items-center justify-between text-[9px] text-slate-400">
@@ -131,46 +149,17 @@
                 </div>
             </div>
 
-            <!-- Audio Queue Selection -->
+            <!-- Whisper JSON Analysis Card (Audio file upload removed per request) -->
             <div id="playerCard" class="bg-white dark:bg-slate-800 p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm space-y-2 shrink-0">
-                <h3 class="font-extrabold text-xs text-slate-700 dark:text-slate-200 flex items-center justify-between">
-                    <span class="flex items-center gap-1.5"><i class="fa-solid fa-layer-group text-red-600"></i> 音源/テキスト解析</span>
-                    <span class="text-[9px] text-emerald-600 font-bold"><i class="fa-solid fa-shield-halved"></i> 8チャンク安全解析</span>
+                <h3 class="font-extrabold text-xs text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
+                    <i class="fa-solid fa-file-code text-red-600"></i> テキスト解析
                 </h3>
-                
-                <label id="fileDropLabel" for="audioFileInput" class="relative group cursor-pointer block">
-                    <input type="file" id="audioFileInput" accept="audio/*" multiple onchange="window.handleFileChange(event)" class="hidden">
-                    
-                    <div class="border-2 border-dashed border-slate-300 dark:border-slate-700 hover:border-red-500 rounded-lg p-2 text-center bg-slate-50 dark:bg-slate-900 transition-all duration-200 group-hover:bg-red-50/30">
-                        <div id="dropzoneDefault" class="space-y-0.5">
-                            <div class="w-6 h-6 mx-auto rounded-full bg-red-100 dark:bg-red-950/60 flex items-center justify-center text-red-600 group-hover:scale-110 transition-transform">
-                                <i class="fa-solid fa-cloud-arrow-up text-xs"></i>
-                            </div>
-                            <p class="text-[11px] font-extrabold text-slate-700 dark:text-slate-200">音声ファイルを選択（複数可）</p>
-                        </div>
 
-                        <div id="dropzoneSelected" class="hidden space-y-1 text-left">
-                            <div class="flex items-center justify-between text-emerald-600 mb-0.5">
-                                <span class="text-[9px] font-extrabold"><i class="fa-solid fa-list-check"></i> キューセット完了</span>
-                                <span class="text-[8px] text-slate-400">タップで再選択</span>
-                            </div>
-                            <div id="queueListContainer" class="max-h-24 overflow-y-auto pr-1"></div>
-                        </div>
-                    </div>
+                <label class="w-full py-2 px-2.5 bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600 text-slate-700 dark:text-slate-200 rounded-lg text-[11px] font-bold shadow-sm transition flex items-center justify-center gap-1.5 cursor-pointer">
+                    <i class="fa-solid fa-file-code text-blue-500 text-xs"></i>
+                    <span>Whisper JSONを意味のまとまりで再解析</span>
+                    <input type="file" accept=".json" multiple onchange="window.handleWhisperJsonChange(event)" class="hidden">
                 </label>
-
-                <button id="startTranscribeBtn" onclick="window.processAudioWithGemini()" class="w-full py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-lg text-xs font-extrabold shadow transition flex items-center justify-center gap-1.5">
-                    <i class="fa-solid fa-wand-magic-sparkles"></i>
-                    <span id="transcribeBtnText">全ブロック深掘り解析スタート</span>
-                </button>
-
-                <div class="border-t border-slate-100 dark:border-slate-700 pt-2 mt-2">
-                    <label class="w-full py-1.5 bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 text-slate-700 dark:text-slate-200 rounded-lg text-[10px] font-bold shadow-sm transition flex items-center justify-center gap-1.5 cursor-pointer">
-                        <i class="fa-solid fa-file-code text-blue-500 text-xs"></i> <span>Whisper JSONを意味のまとまりで再解析</span>
-                        <input type="file" accept=".json" multiple onchange="window.handleWhisperJsonChange(event)" class="hidden">
-                    </label>
-                    <p class="text-[8px] text-slate-400 text-center mt-1 leading-tight">8文節バッチ最適化 ➔ コスト60%削減 ➔ 自動保存</p>
-                </div>
             </div>
 
             <!-- Progress Bar -->
@@ -184,11 +173,11 @@
                 </div>
             </div>
 
-            <!-- IndexedDB Unlimited History Panel -->
+            <!-- IndexedDB History Panel -->
             <div class="bg-white dark:bg-slate-800 p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm flex-1 flex flex-col min-h-[180px]">
                 <div class="flex items-center justify-between pb-1 border-b border-slate-100 dark:border-slate-700 mb-1.5 gap-1 shrink-0">
                     <h4 class="font-extrabold text-xs text-slate-700 dark:text-slate-200 flex items-center gap-1 shrink-0 truncate">
-                        <i class="fa-solid fa-database text-blue-500"></i> 履歴<span class="hidden sm:inline">(無制限)</span>
+                        <i class="fa-solid fa-database text-blue-500"></i> 履歴
                     </h4>
                     <div class="flex items-center gap-0.5 sm:gap-1 shrink-0">
                         <button id="btnReanalyzeSelected" disabled onclick="reanalyzeSelectedHistories()" class="px-1.5 py-0.5 bg-slate-200 text-slate-400 rounded text-[9px] font-bold transition flex items-center gap-0.5 opacity-60 shrink-0 whitespace-nowrap cursor-not-allowed">
@@ -248,8 +237,8 @@
             <!-- Transcript Subview -->
             <div id="transcriptView" class="flex-1 p-3 overflow-y-auto space-y-3">
                 <div id="emptyState" class="h-full flex flex-col items-center justify-center text-xs text-slate-400 font-bold gap-2">
-                    <i class="fa-solid fa-file-audio text-3xl text-slate-300 dark:text-slate-700"></i>
-                    <span>音声またはJSONファイルを選択して「解析スタート」を押してください</span>
+                    <i class="fa-solid fa-file-code text-3xl text-slate-300 dark:text-slate-700"></i>
+                    <span>Whisper JSONファイルを選択して再解析を実行してください</span>
                 </div>
                 <div id="transcriptContainer" class="space-y-3"></div>
             </div>
@@ -352,10 +341,18 @@
     </div>
 
     <script>
+        // ---------- Constants & Database Configuration ----------
         const DB_NAME = 'SuaraTeksIDProDB';
-        const DB_VERSION = 2; // Upgraded to v2 to include persistent TTS WAV cache
+        const DB_VERSION = 2;
         const STORE_NAME = 'sessions';
         const TTS_STORE_NAME = 'tts_audio_cache';
+
+        // Live API candidate models ordered from newest to fallback (avoids Code 1008 model mismatch)
+        const LIVE_MODEL_CANDIDATES = [
+            "models/gemini-4-live",
+            "models/gemini-3.8-live",
+            "models/gemini-2.5-flash-native-audio-preview-12-2025"
+        ];
 
         const INDO_STOP_WORDS = new Set([
             'a','di','ke','dan','yang','ini','itu','ada','dari','pada','atau','untuk','agar','bisa','sudah',
@@ -550,7 +547,8 @@
                 this.isSetupComplete = false;
                 this.setupPromise = null;
                 this.idleTimer = null;
-                this.IDLE_TIMEOUT_MS = 60000; // Keep WebSocket warm for 60s for 0ms handshake on subsequent clicks
+                this.IDLE_TIMEOUT_MS = 60000;
+                this.preferredModel = null;
 
                 this.audioCtx = null;
                 this.memoryBufferCache = new Map(); // L1 Cache: cacheKey -> AudioBuffer
@@ -617,14 +615,12 @@
                 this.currentRequestId++;
                 this.currentStreamState = null;
 
-                // Stop all scheduled Web Audio buffer sources immediately
                 this.activeSources.forEach(src => {
                     try { src.stop(); src.disconnect(); } catch (e) {}
                 });
                 this.activeSources = [];
                 this.nextPlayTime = 0;
 
-                // Reset UI states
                 if (this.activeUi.type === 'block' && this.activeUi.blockId) {
                     updateBlockToggleUI(this.activeUi.blockId, 'stopped');
                 }
@@ -650,44 +646,30 @@
                 return clean;
             }
 
-            async connectLiveSession(apiKey) {
-                if (this.ws && this.ws.readyState === WebSocket.OPEN && this.isSetupComplete) {
-                    this.resetIdleTimer();
-                    return;
-                }
-
-                if (this.setupPromise) {
-                    return this.setupPromise;
-                }
-
-                this.updateWsBadge('connecting');
-
-                this.setupPromise = new Promise((resolve, reject) => {
-                    // Gemini Multimodal Live API WebSocket Endpoint
+            tryConnectWithModel(apiKey, modelName) {
+                return new Promise((resolve, reject) => {
                     var wsUrl = 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=' + encodeURIComponent(apiKey);
                     var ws;
                     try {
                         ws = new WebSocket(wsUrl);
                     } catch (e) {
-                        this.setupPromise = null;
-                        this.updateWsBadge('disconnected');
                         reject(e);
                         return;
                     }
 
-                    this.ws = ws;
+                    var settled = false;
                     var timeoutId = setTimeout(() => {
-                        if (!this.isSetupComplete) {
-                            this.closeWebSocket();
-                            reject(new Error('Live API接続がタイムアウトしました'));
+                        if (!settled) {
+                            settled = true;
+                            try { ws.close(); } catch (e) {}
+                            reject(new Error('Live API接続がタイムアウトしました (' + modelName + ')'));
                         }
-                    }, 10000);
+                    }, 8000);
 
                     ws.onopen = () => {
-                        // Configure pure Text-to-Speech session with Puck voice
                         var setupMsg = {
                             setup: {
-                                model: "models/gemini-2.0-flash-exp",
+                                model: modelName,
                                 generationConfig: {
                                     responseModalities: ["AUDIO"],
                                     speechConfig: {
@@ -716,42 +698,91 @@
                             }
                             var msg = JSON.parse(rawData);
 
-                            if (msg.setupComplete) {
+                            if (msg.setupComplete && !settled) {
+                                settled = true;
                                 clearTimeout(timeoutId);
+                                this.ws = ws;
+                                this.preferredModel = modelName;
                                 this.isSetupComplete = true;
                                 this.setupPromise = null;
                                 this.updateWsBadge('connected');
                                 this.resetIdleTimer();
+
+                                ws.onmessage = async (ev2) => {
+                                    try {
+                                        var d2 = ev2.data instanceof Blob ? await ev2.data.text() : ev2.data;
+                                        var m2 = JSON.parse(d2);
+                                        if (m2.serverContent) {
+                                            this.handleServerContent(m2.serverContent);
+                                        }
+                                    } catch (e2) {}
+                                };
+
+                                ws.onerror = () => {
+                                    this.closeWebSocket();
+                                };
+
+                                ws.onclose = () => {
+                                    this.ws = null;
+                                    this.isSetupComplete = false;
+                                    this.setupPromise = null;
+                                    this.updateWsBadge('disconnected');
+                                };
+
                                 resolve();
                                 return;
                             }
-
-                            if (msg.serverContent) {
-                                this.handleServerContent(msg.serverContent);
-                            }
-                        } catch (parseErr) {
-                            console.warn('[LiveTTS] Message parse error:', parseErr);
-                        }
+                        } catch (parseErr) {}
                     };
 
-                    ws.onerror = (err) => {
-                        clearTimeout(timeoutId);
-                        this.closeWebSocket();
-                        reject(new Error('Live API WebSocket接続エラーが発生しました'));
+                    ws.onerror = () => {
+                        if (!settled) {
+                            settled = true;
+                            clearTimeout(timeoutId);
+                            reject(new Error('Live API WebSocket接続エラー (' + modelName + ')'));
+                        }
                     };
 
                     ws.onclose = (ev) => {
-                        clearTimeout(timeoutId);
-                        var wasComplete = this.isSetupComplete;
-                        this.ws = null;
-                        this.isSetupComplete = false;
-                        this.setupPromise = null;
-                        this.updateWsBadge('disconnected');
-                        if (!wasComplete) {
-                            reject(new Error('Live API接続が切断されました (Code: ' + ev.code + ')'));
+                        if (!settled) {
+                            settled = true;
+                            clearTimeout(timeoutId);
+                            reject(new Error('Live API接続が切断されました (Model: ' + modelName + ', Code: ' + ev.code + ')'));
                         }
                     };
                 });
+            }
+
+            async connectLiveSession(apiKey) {
+                if (this.ws && this.ws.readyState === WebSocket.OPEN && this.isSetupComplete) {
+                    this.resetIdleTimer();
+                    return;
+                }
+
+                if (this.setupPromise) {
+                    return this.setupPromise;
+                }
+
+                this.updateWsBadge('connecting');
+
+                var candidates = this.preferredModel
+                    ? [this.preferredModel].concat(LIVE_MODEL_CANDIDATES.filter(m => m !== this.preferredModel))
+                    : LIVE_MODEL_CANDIDATES;
+
+                this.setupPromise = (async () => {
+                    var lastErr = null;
+                    for (var i = 0; i < candidates.length; i++) {
+                        try {
+                            await this.tryConnectWithModel(apiKey, candidates[i]);
+                            return;
+                        } catch (err) {
+                            lastErr = err;
+                        }
+                    }
+                    this.setupPromise = null;
+                    this.updateWsBadge('disconnected');
+                    throw lastErr || new Error('利用可能なLive APIモデルに接続できませんでした');
+                })();
 
                 return this.setupPromise;
             }
@@ -762,7 +793,6 @@
 
                 this.resetIdleTimer();
 
-                // Extract inline PCM audio chunks (24kHz, 16-bit signed LE, Mono)
                 if (serverContent.modelTurn && Array.isArray(serverContent.modelTurn.parts)) {
                     for (var i = 0; i < serverContent.modelTurn.parts.length; i++) {
                         var part = serverContent.modelTurn.parts[i];
@@ -772,7 +802,6 @@
                     }
                 }
 
-                // When model finishes speaking, assemble full WAV and persist in IndexedDB
                 if (serverContent.turnComplete) {
                     state.isTurnComplete = true;
                     this.finalizeAndCacheStream(state);
@@ -787,10 +816,8 @@
                 var pcm16 = new Int16Array(pcmBuffer);
                 if (pcm16.length === 0) return;
 
-                // Store raw Int16 chunk for WAV creation & L1 caching
                 state.pcmChunks.push(pcm16);
 
-                // First audio chunk arrived -> Switch UI from loading to playing immediately!
                 if (!state.hasStartedPlaying) {
                     state.hasStartedPlaying = true;
                     if (this.activeUi.type === 'block' && this.activeUi.blockId) {
@@ -802,7 +829,6 @@
                     }
                 }
 
-                // Convert Int16 PCM to Float32 AudioBuffer
                 var sampleRate = 24000;
                 var audioBuffer = ctx.createBuffer(1, pcm16.length, sampleRate);
                 var channelData = audioBuffer.getChannelData(0);
@@ -816,14 +842,12 @@
                 source.playbackRate.value = rate;
                 source.connect(ctx.destination);
 
-                // Seamless gapless scheduling
                 var now = ctx.currentTime;
                 if (this.nextPlayTime < now) {
                     this.nextPlayTime = now + 0.01;
                 }
                 source.start(this.nextPlayTime);
 
-                // Adjust duration by playbackRate for exact next start time
                 var effectiveDuration = audioBuffer.duration / rate;
                 this.nextPlayTime += effectiveDuration;
 
@@ -833,7 +857,6 @@
                     var idx = this.activeSources.indexOf(source);
                     if (idx > -1) this.activeSources.splice(idx, 1);
 
-                    // If all scheduled chunks finished and turn is complete, reset UI
                     if (state.requestId === this.currentRequestId && state.isTurnComplete && this.activeSources.length === 0) {
                         this.stopPlayback();
                     }
@@ -846,7 +869,6 @@
                     return;
                 }
 
-                // Merge all Int16 chunks
                 var totalSamples = 0;
                 state.pcmChunks.forEach(c => totalSamples += c.length);
                 var mergedPcm16 = new Int16Array(totalSamples);
@@ -856,7 +878,6 @@
                     offset += c.length;
                 });
 
-                // 1. Build full AudioBuffer for L1 Memory Cache (0ms replay)
                 var ctx = this.ensureAudioContext();
                 var fullBuffer = ctx.createBuffer(1, mergedPcm16.length, 24000);
                 var channelData = fullBuffer.getChannelData(0);
@@ -865,7 +886,6 @@
                 }
                 this.memoryBufferCache.set(state.cacheKey, fullBuffer);
 
-                // 2. Build WAV Blob and save to L2 IndexedDB Persistent Cache
                 var wavBlob = pcmToWav(mergedPcm16, 24000);
                 await dbPutTtsCache(state.cacheKey, wavBlob, state.isWord);
             }
@@ -904,13 +924,11 @@
                 var speechText = this.cleanTextForSpeech(text, isWord);
                 if (!speechText) return;
 
-                // Toggle pause/stop if clicking the currently playing block button
                 if (blockId && this.activeUi.type === 'block' && this.activeUi.blockId === blockId) {
                     this.stopPlayback();
                     return;
                 }
 
-                // Interrupt any ongoing audio immediately
                 this.stopPlayback();
 
                 var reqId = this.currentRequestId;
@@ -922,14 +940,14 @@
                     wordEl: wordEl
                 };
 
-                // --- LAYER 1: Memory AudioBuffer Cache (0ms latency) ---
+                // L1 Memory AudioBuffer Cache (0ms)
                 if (this.memoryBufferCache.has(cacheKey)) {
                     var cachedBuf = this.memoryBufferCache.get(cacheKey);
                     this.playAudioBufferDirect(cachedBuf, reqId);
                     return;
                 }
 
-                // --- LAYER 2: IndexedDB Persistent WAV Cache (~10-20ms latency) ---
+                // L2 IndexedDB Persistent WAV Cache
                 var dbRecord = await dbGetTtsCache(cacheKey);
                 if (reqId !== this.currentRequestId) return;
 
@@ -943,12 +961,10 @@
                         this.memoryBufferCache.set(cacheKey, decodedBuf);
                         this.playAudioBufferDirect(decodedBuf, reqId);
                         return;
-                    } catch (decodeErr) {
-                        console.warn('[LiveTTS] Cached WAV decode failed, falling back to Live API:', decodeErr);
-                    }
+                    } catch (decodeErr) {}
                 }
 
-                // --- LAYER 3: Gemini Multimodal Live API Real-Time Streaming ---
+                // L3 Gemini Multimodal Live API Real-Time Streaming
                 var apiKey = getApiKey();
                 if (!apiKey) {
                     this.stopPlayback();
@@ -1006,7 +1022,7 @@
 
         window.liveTtsEngine = new GeminiLiveStreamingTTS();
 
-        // ---------- Network & Audio File Utilities ----------
+        // ---------- Network & App State ----------
         window.addEventListener('online', updateOnlineStatus);
         window.addEventListener('offline', updateOnlineStatus);
         function updateOnlineStatus() {
@@ -1020,103 +1036,6 @@
             }
         }
 
-        async function splitAudioFileIntoWavChunks(file, maxDurationSeconds = 180) {
-            try {
-                var arrayBuffer = await file.arrayBuffer();
-                var audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-                var audioBuffer = await audioCtx.decodeAudioData(arrayBuffer);
-                await audioCtx.close();
-
-                var targetSampleRate = 16000;
-                var totalDuration = audioBuffer.duration;
-
-                if (totalDuration <= maxDurationSeconds) {
-                    var singleWav = await resampleAndExportWav(audioBuffer, 0, audioBuffer.length, targetSampleRate);
-                    return [{ chunkIndex: 0, blob: singleWav, duration: totalDuration }];
-                }
-
-                var origSampleRate = audioBuffer.sampleRate;
-                var samplesPerChunk = maxDurationSeconds * origSampleRate;
-                var totalChunks = Math.ceil(audioBuffer.length / samplesPerChunk);
-                var chunks = [];
-
-                for (var i = 0; i < totalChunks; i++) {
-                    var startSample = Math.floor(i * samplesPerChunk);
-                    var endSample = Math.min(audioBuffer.length, Math.floor(startSample + samplesPerChunk));
-                    var chunkWavBlob = await resampleAndExportWav(audioBuffer, startSample, endSample, targetSampleRate);
-                    
-                    chunks.push({
-                        chunkIndex: i,
-                        blob: chunkWavBlob,
-                        duration: (endSample - startSample) / origSampleRate
-                    });
-                }
-                return chunks;
-            } catch (e) {
-                return [{ chunkIndex: 0, blob: file, duration: 0 }];
-            }
-        }
-
-        async function resampleAndExportWav(audioBuffer, startSample, endSample, targetSampleRate) {
-            var frameCount = endSample - startSample;
-            var duration = frameCount / audioBuffer.sampleRate;
-            var targetLength = Math.ceil(duration * targetSampleRate);
-
-            var offlineCtx = new OfflineAudioContext(1, targetLength, targetSampleRate);
-            var src = offlineCtx.createBufferSource();
-
-            var tempBuffer = offlineCtx.createBuffer(audioBuffer.numberOfChannels, frameCount, audioBuffer.sampleRate);
-            for (var c = 0; c < audioBuffer.numberOfChannels; c++) {
-                tempBuffer.copyToChannel(audioBuffer.getChannelData(c).subarray(startSample, endSample), c);
-            }
-
-            src.buffer = tempBuffer;
-            src.connect(offlineCtx.destination);
-            src.start(0);
-
-            var renderedBuffer = await offlineCtx.startRendering();
-            return monoAudioBufferToWavBlob(renderedBuffer);
-        }
-
-        function monoAudioBufferToWavBlob(buffer) {
-            var length = buffer.length * 2 + 44;
-            var out = new DataView(new ArrayBuffer(length));
-            var sampleRate = buffer.sampleRate;
-            var channelData = buffer.getChannelData(0);
-            var pos = 0;
-
-            function writeString(str) {
-                for (var i = 0; i < str.length; i++) {
-                    out.setUint8(pos++, str.charCodeAt(i));
-                }
-            }
-
-            writeString('RIFF');
-            out.setUint32(pos, length - 8, true); pos += 4;
-            writeString('WAVE');
-            writeString('fmt ');
-            out.setUint32(pos, 16, true); pos += 4;
-            out.setUint16(pos, 1, true); pos += 2;
-            out.setUint16(pos, 1, true); pos += 2;
-            out.setUint32(pos, sampleRate, true); pos += 4;
-            out.setUint32(pos, sampleRate * 2, true); pos += 4;
-            out.setUint16(pos, 2, true); pos += 2;
-            out.setUint16(pos, 16, true); pos += 2;
-            writeString('data');
-            out.setUint32(pos, length - pos - 4, true); pos += 4;
-
-            for (var i = 0; i < channelData.length; i++) {
-                var sample = Math.max(-1, Math.min(1, channelData[i]));
-                sample = (0.5 + sample < 0 ? sample * 32768 : sample * 32767) | 0;
-                out.setInt16(pos, sample, true);
-                pos += 2;
-            }
-
-            return new Blob([out.buffer], { type: 'audio/wav' });
-        }
-
-        window.fileQueue = [];
-        window.isQueueProcessing = false;
         window.currentLoadedSessionId = null;
         window.currentLoadedFileName = '';
         window.transcriptBlocks = [];
@@ -1135,17 +1054,14 @@
 
         var sleep = function(ms) { return new Promise(function(resolve) { setTimeout(resolve, ms); }); };
 
-        // ---------- PRE-REQUEST SMART GUARD (事前判断＆トークン/レート制御エンジン) ----------
         window.apiRateTracker = {
             requestTimestamps: [],
             maxRequestsPerMinute: 12,
-            
             async guardRateLimit() {
                 var now = Date.now();
                 this.requestTimestamps = this.requestTimestamps.filter(function(ts) {
                     return now - ts < 60000;
                 });
-
                 if (this.requestTimestamps.length >= this.maxRequestsPerMinute) {
                     var oldestInWindow = this.requestTimestamps[0];
                     var waitTime = 60000 - (now - oldestInWindow) + 500;
@@ -1165,10 +1081,8 @@
                 totalIndoChars += (b.indonesian || '').length;
                 totalJapChars += (b.japanese || '').length;
             });
-
             var inputTokensEst = Math.ceil(totalIndoChars / 3.5) + Math.ceil(totalJapChars / 1.5) + 600;
             var outputTokensEst = chunkBlocks.length * 200;
-
             return {
                 inputTokens: inputTokensEst,
                 outputTokens: outputTokensEst,
@@ -1207,7 +1121,6 @@
             if (display) display.textContent = window.speechRate.toFixed(2) + 'x';
             var slider = document.getElementById('speechRateSlider');
             if (slider) slider.value = window.speechRate;
-            
             window.liveTtsEngine.updateActivePlaybackRate(window.speechRate);
         }
 
@@ -1262,13 +1175,7 @@
                 var lastBrace = raw.lastIndexOf('}');
                 var lastBracket = raw.lastIndexOf(']');
                 var endIdx = Math.max(lastBrace, lastBracket);
-
-                if (endIdx > startIdx) {
-                    candidate = raw.substring(startIdx, endIdx + 1);
-                } else {
-                    candidate = raw.substring(startIdx);
-                }
-
+                candidate = endIdx > startIdx ? raw.substring(startIdx, endIdx + 1) : raw.substring(startIdx);
                 try { return JSON.parse(candidate); } catch (e4) {}
             }
 
@@ -1310,13 +1217,6 @@
             throw new Error('JSONの構造解析に失敗しました');
         }
 
-        function formatBytes(bytes) {
-            if (bytes === 0) return '0 Bytes';
-            var k = 1024, sizes = ['Bytes', 'KB', 'MB', 'GB'];
-            var i = Math.floor(Math.log(bytes) / Math.log(k));
-            return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
-        }
-
         function resetActiveSessionState(newFileName) {
             window.liveTtsEngine.stopPlayback();
             window.currentLoadedSessionId = 'session-' + Date.now();
@@ -1347,80 +1247,6 @@
             } else {
                 badge.classList.add('hidden');
             }
-        }
-
-        window.handleFileChange = function(event) {
-            var input = (event && event.target) ? event.target : document.getElementById('audioFileInput');
-            var files = input ? input.files : null;
-            if (!files || files.length === 0) return;
-            processSelectedFiles(Array.from(files));
-        };
-
-        function processSelectedFiles(files) {
-            var validFiles = files.filter(function(f) { return f.type.startsWith('audio/') || f.name.match(/\.(mp3|wav|m4a|aac|ogg|flac)$/i); }).slice(0, 10);
-            if (validFiles.length === 0) {
-                showToast('音声ファイルが選択されていません', 'error');
-                return;
-            }
-            window.fileQueue = validFiles.map(function(f, idx) {
-                return { id: 'queue-' + Date.now() + '-' + idx, file: f, status: 'waiting', progress: 0 };
-            });
-            renderQueueUI();
-            showToast(window.fileQueue.length + ' 件の音源をキューにセットしました！', 'info');
-        }
-
-        function renderQueueUI() {
-            var dropzoneDefault = document.getElementById('dropzoneDefault');
-            var dropzoneSelected = document.getElementById('dropzoneSelected');
-            var queueListContainer = document.getElementById('queueListContainer');
-
-            if (!window.fileQueue || window.fileQueue.length === 0) {
-                if (dropzoneDefault) dropzoneDefault.classList.remove('hidden');
-                if (dropzoneSelected) dropzoneSelected.classList.add('hidden');
-                return;
-            }
-
-            if (dropzoneDefault) dropzoneDefault.classList.add('hidden');
-            if (dropzoneSelected) dropzoneSelected.classList.remove('hidden');
-
-            var html = '';
-            window.fileQueue.forEach(function(q, idx) {
-                var statusBadge = '';
-                if (q.status === 'waiting') statusBadge = '<span class="text-[9px] px-1.5 py-0.5 rounded bg-slate-200 text-slate-600 font-bold">待機中</span>';
-                else if (q.status === 'processing') statusBadge = '<span class="text-[9px] px-1.5 py-0.5 rounded bg-amber-500 text-white font-bold"><i class="fa-solid fa-spinner fa-spin"></i> 解析中</span>';
-                else if (q.status === 'completed') statusBadge = '<span class="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500 text-white font-bold"><i class="fa-solid fa-check"></i> 完了</span>';
-                else if (q.status === 'error') statusBadge = '<button onclick="retryQueueItem(\'' + q.id + '\', event)" class="text-[9px] px-1.5 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white font-bold transition flex items-center gap-1">再試行</button>';
-
-                html += '<div class="flex items-center justify-between gap-1 text-xs p-1 rounded bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 mb-1">' +
-                    '<div class="min-w-0 flex-1">' +
-                        '<p class="font-bold text-slate-800 dark:text-slate-100 truncate text-[10px]">' + (idx + 1) + '. ' + escapeHtml(q.file.name) + '</p>' +
-                        '<p class="text-[8px] text-slate-400 font-mono">' + formatBytes(q.file.size) + '</p>' +
-                    '</div>' +
-                    '<div class="shrink-0">' + statusBadge + '</div>' +
-                '</div>';
-            });
-            if (queueListContainer) queueListContainer.innerHTML = html;
-        }
-
-        window.retryQueueItem = function(itemId, event) {
-            if (event) event.stopPropagation();
-            var item = window.fileQueue.find(function(q) { return q.id === itemId; });
-            if (item) { item.status = 'waiting'; renderQueueUI(); window.processAudioWithGemini(); }
-        };
-
-        function initDropzoneEvents() {
-            var label = document.getElementById('fileDropLabel');
-            if (!label) return;
-            ['dragenter', 'dragover'].forEach(function(eventName) {
-                label.addEventListener(eventName, function(e) { e.preventDefault(); e.stopPropagation(); label.classList.add('dropzone-active'); }, false);
-            });
-            ['dragleave', 'drop'].forEach(function(eventName) {
-                label.addEventListener(eventName, function(e) { e.preventDefault(); e.stopPropagation(); label.classList.remove('dropzone-active'); }, false);
-            });
-            label.addEventListener('drop', function(e) {
-                var files = e.dataTransfer.files;
-                if (files && files.length > 0) processSelectedFiles(Array.from(files));
-            }, false);
         }
 
         async function fetchGeminiApi(apiKey, payload) {
@@ -1527,7 +1353,7 @@
             writeString(view, 36, 'data');
             view.setUint32(40, dataSize, true);
 
-            var fadeSamples = Math.min(pcm16.length, Math.floor(sampleRate * 0.03)); // 30ms smooth tail fade
+            var fadeSamples = Math.min(pcm16.length, Math.floor(sampleRate * 0.03));
             var offset = 44;
             for (var i = 0; i < pcm16.length; i++, offset += 2) {
                 var sample = pcm16[i];
@@ -1573,13 +1399,11 @@
                 return;
             }
 
-            var btn = document.getElementById('startTranscribeBtn');
             var progressContainer = document.getElementById('chunkProgressContainer');
             var progressLabel = document.getElementById('chunkProgressLabel');
             var progressPercent = document.getElementById('chunkProgressPercent');
             var progressBar = document.getElementById('chunkProgressBar');
 
-            if (btn) btn.disabled = true;
             if (progressContainer) progressContainer.classList.remove('hidden');
 
             for (var i = 0; i < files.length; i++) {
@@ -1617,7 +1441,7 @@
                     var cleanFileName = formatOutputFileName(file.name);
                     resetActiveSessionState(cleanFileName);
 
-                    if (progressLabel) progressLabel.innerHTML = '<i class="fa-solid fa-align-left text-amber-500"></i> <span>意味のまとまり（チャンク）に分割・翻訳中...</span>';
+                    if (progressLabel) progressLabel.innerHTML = '<i class="fa-solid fa-align-left text-amber-500"></i> <span>意味のまとまりに分割・翻訳中...</span>';
                     if (progressBar) progressBar.style.width = '20%';
                     if (progressPercent) progressPercent.textContent = '20%';
 
@@ -1656,7 +1480,7 @@
                     var parsedRes = safeParseTruncatedJson(resultText);
 
                     var chunkedBlocks = parsedRes.blocks || [];
-                    if (!Array.isArray(chunkedBlocks) || chunkedBlocks.length === 0) throw new Error('テキストのチャンク分割・再構築に失敗しました');
+                    if (!Array.isArray(chunkedBlocks) || chunkedBlocks.length === 0) throw new Error('テキストの分割・再構築に失敗しました');
 
                     var formattedBlocks = chunkedBlocks.map(function(b, idx) {
                         return {
@@ -1678,7 +1502,7 @@
                         window.transcriptBlocks,
                         apiKey,
                         cleanFileName,
-                        function(chunkIdx, totalChunks, currentPct, label) {
+                        function(chunkIdx, totalChunks, currentPct) {
                             var mappedPct = Math.floor(30 + (currentPct * 0.7));
                             if (progressLabel) progressLabel.innerHTML = '<i class="fa-solid fa-brain text-blue-500"></i> <span class="truncate">【文法・単語解析】' + chunkIdx + '/' + totalChunks + '</span>';
                             if (progressBar) progressBar.style.width = mappedPct + '%';
@@ -1717,7 +1541,6 @@
                 await sleep(1500);
             }
 
-            if (btn) btn.disabled = false;
             setTimeout(function() { if (progressContainer) progressContainer.classList.add('hidden'); }, 1000);
             event.target.value = ''; 
         };
@@ -1879,171 +1702,6 @@
             };
         }
 
-        window.processAudioWithGemini = async function() {
-            if (!window.fileQueue || window.fileQueue.length === 0) {
-                showToast('音源ファイルがキューに追加されていません', 'error');
-                return;
-            }
-
-            var apiKey = getApiKey();
-            if (!apiKey) {
-                showToast('Gemini API Key が設定されていません。', 'error');
-                openModal('apiKeyModal');
-                return;
-            }
-
-            if (window.isQueueProcessing) return;
-            window.isQueueProcessing = true;
-
-            var btn = document.getElementById('startTranscribeBtn');
-            var btnText = document.getElementById('transcribeBtnText');
-            var progressContainer = document.getElementById('chunkProgressContainer');
-            if (btn) btn.disabled = true;
-            if (progressContainer) progressContainer.classList.remove('hidden');
-
-            for (var i = 0; i < window.fileQueue.length; i++) {
-                var item = window.fileQueue[i];
-                if (item.status === 'completed') continue;
-
-                resetActiveSessionState(item.file.name);
-
-                item.status = 'processing';
-                renderQueueUI();
-                if (btnText) btnText.textContent = '解析中 (' + (i + 1) + '/' + window.fileQueue.length + ')';
-
-                try {
-                    await processSingleFileWithLongAudioChunking(item, apiKey, i + 1, window.fileQueue.length);
-                    item.status = 'completed';
-                    renderQueueUI();
-                } catch (err) {
-                    console.error('Queue Error:', err);
-                    item.status = 'error';
-                    renderQueueUI();
-                    showToast('エラー: ' + translateErrorMessage(err.message), 'error');
-                    if (err.message.includes('401') || err.message.includes('認証エラー') || err.message.includes('Key')) {
-                        openModal('apiKeyModal', true);
-                        break;
-                    }
-                }
-                await sleep(2000);
-            }
-
-            window.isQueueProcessing = false;
-            if (btn) btn.disabled = false;
-            if (btnText) btnText.textContent = "全ブロック深掘り解析スタート";
-            showToast('すべてのキューファイルの解析処理が完了しました', 'info');
-            setTimeout(function() { if (progressContainer) progressContainer.classList.add('hidden'); }, 1000);
-        };
-
-        async function processSingleFileWithLongAudioChunking(queueItem, apiKey, currentIdx, totalIdx) {
-            var file = queueItem.file;
-
-            var progressLabel = document.getElementById('chunkProgressLabel');
-            var progressPercent = document.getElementById('chunkProgressPercent');
-            var progressBar = document.getElementById('chunkProgressBar');
-
-            if (progressLabel) progressLabel.innerHTML = '<i class="fa-solid fa-scissors text-amber-500"></i> <span>[' + currentIdx + '/' + totalIdx + '] 音声を軽量化・分割処理中...</span>';
-            if (progressBar) progressBar.style.width = '10%';
-            if (progressPercent) progressPercent.textContent = '10%';
-
-            var wavChunks = await splitAudioFileIntoWavChunks(file, 180);
-            var allCombinedBlocks = [];
-
-            for (var c = 0; c < wavChunks.length; c++) {
-                var chunkObj = wavChunks[c];
-                var subPct = Math.floor(10 + ((c / wavChunks.length) * 40));
-                if (progressLabel) progressLabel.innerHTML = '<i class="fa-solid fa-spinner fa-spin text-amber-500"></i> <span>パート ' + (c + 1) + '/' + wavChunks.length + ' を文字起こし中...</span>';
-                if (progressBar) progressBar.style.width = subPct + '%';
-                if (progressPercent) progressPercent.textContent = subPct + '%';
-
-                var chunkBase64 = await new Promise(function(resolve, reject) {
-                    var reader = new FileReader();
-                    reader.onload = function(e) { resolve(e.target.result.split(',')[1]); };
-                    reader.onerror = reject;
-                    reader.readAsDataURL(chunkObj.blob);
-                });
-
-                var transcribePrompt = 'Transcribe this Indonesian audio accurately with Japanese translation for each sentence block.';
-
-                var payload = {
-                    contents: [{ role: 'user', parts: [{ text: transcribePrompt }, { inlineData: { mimeType: 'audio/wav', data: chunkBase64 } }] }],
-                    generationConfig: { 
-                        responseMimeType: "application/json",
-                        responseSchema: {
-                            type: "ARRAY",
-                            items: {
-                                type: "OBJECT",
-                                properties: {
-                                    speaker: { type: "STRING" },
-                                    indonesian: { type: "STRING" },
-                                    japanese: { type: "STRING" }
-                                },
-                                required: ["speaker", "indonesian", "japanese"]
-                            }
-                        },
-                        maxOutputTokens: 8192 
-                    }
-                };
-
-                var resData = await fetchGeminiApi(apiKey, payload);
-                var rawText = extractGeminiText(resData);
-                var parsed = safeParseTruncatedJson(rawText);
-                var subBlocks = Array.isArray(parsed) ? parsed : (parsed.transcript || parsed.blocks || parsed.items || parsed.data || []);
-
-                subBlocks.forEach(function(sb) {
-                    allCombinedBlocks.push({
-                        id: 'block-' + Date.now() + '-' + allCombinedBlocks.length,
-                        blockIndex: allCombinedBlocks.length,
-                        speaker: sb.speaker || 'Pembicara 1',
-                        indonesian: sb.indonesian || '',
-                        japanese: sb.japanese || '',
-                        grammarExplanation: '解析中...'
-                    });
-                });
-                await sleep(1500);
-            }
-
-            if (allCombinedBlocks.length === 0) throw new Error('音声からテキストが読み取れませんでした');
-
-            window.transcriptBlocks = allCombinedBlocks;
-            renderTranscriptContainer();
-            if (window.innerWidth < 768) switchMobileTab('transcript');
-
-            var cleanFileName = formatOutputFileName(file.name);
-            var finalRes = await reanalyzeBlocksCore(
-                window.transcriptBlocks,
-                apiKey,
-                cleanFileName,
-                function(chunkIdx, totalChunks, currentPct, label) {
-                    var mappedPct = Math.floor(50 + (currentPct * 0.5));
-                    if (progressLabel) progressLabel.innerHTML = '<i class="fa-solid fa-brain text-blue-500"></i> <span class="truncate">【文法・単語解析】' + chunkIdx + '/' + totalChunks + '</span>';
-                    if (progressBar) progressBar.style.width = mappedPct + '%';
-                    if (progressPercent) progressPercent.textContent = mappedPct + '%';
-                }
-            );
-
-            window.transcriptBlocks = finalRes.blocks;
-            window.vocabList = finalRes.vocab;
-
-            if (progressBar) progressBar.style.width = '100%';
-            if (progressPercent) progressPercent.textContent = '100%';
-
-            renderTranscriptContainer();
-            renderGrammarContainer();
-            renderVocabContainer();
-
-            await saveCurrentToHistory(cleanFileName, false);
-            var singleDataObj = {
-                id: window.currentLoadedSessionId,
-                fileName: cleanFileName,
-                date: new Date().toLocaleDateString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }),
-                timestamp: Date.now(),
-                blocks: window.transcriptBlocks,
-                vocab: window.vocabList
-            };
-            exportDataToFile(singleDataObj, cleanFileName + '.json');
-        }
-
         window.reanalyzeSelectedHistories = async function() {
             if (!window.selectedHistoryIds || window.selectedHistoryIds.length === 0) return;
 
@@ -2170,6 +1828,7 @@
             }
         };
 
+        // ---------- Modal & API Key ----------
         function openModal(id, isQuotaError) {
             var input = document.getElementById('apiKeyInput');
             var notice = document.getElementById('apiKeyNotice');
@@ -2192,6 +1851,7 @@
             var clean = String(input ? input.value : '').trim().replace(/^["']|["']$/g, '');
             if (clean && clean.length > 5) {
                 localStorage.setItem('suarateks_gemini_key', clean);
+                window.liveTtsEngine.closeWebSocket();
                 showToast('API Keyを保存しました！', 'info');
                 closeModal('apiKeyModal');
             } else {
@@ -2237,6 +1897,7 @@
             }).join(' ');
         }
 
+        // ---------- Rendering Views ----------
         function renderTranscriptContainer() {
             var emptyState = document.getElementById('emptyState');
             var container = document.getElementById('transcriptContainer');
@@ -2461,6 +2122,7 @@
             updateFlashcardUI();
         }
 
+        // ---------- History & JSON Import/Export ----------
         async function loadHistoryFromStorage() {
             try {
                 var history = await dbGetAllSessions();
@@ -2523,7 +2185,7 @@
             var container = document.getElementById('historyList');
             if (!container) return;
             if (!history || history.length === 0) {
-                container.innerHTML = '<p class="text-xs text-slate-400 py-1.5 text-center">履歴なし (IndexedDB)</p>';
+                container.innerHTML = '<p class="text-xs text-slate-400 py-1.5 text-center">履歴なし</p>';
                 window.selectedHistoryIds = [];
                 updateHistoryActionButtonsState();
                 return;
@@ -2573,8 +2235,7 @@
             showToast(selectedItems.length + ' 件の履歴を個別JSONとして保存しました！', 'info');
         }
 
-        async function saveCurrentToHistory(fileName, showToastNotification) {
-            if (showToastNotification === undefined) showToastNotification = true;
+        async function saveCurrentToHistory(fileName) {
             if (!window.transcriptBlocks || window.transcriptBlocks.length === 0) return;
             try {
                 var formattedName = formatOutputFileName(fileName);
@@ -2652,7 +2313,7 @@
             await dbClearAll();
             window.selectedHistoryIds = [];
             renderHistoryList([]);
-            showToast('IndexedDB履歴をすべて消去しました', 'info');
+            showToast('履歴をすべて消去しました', 'info');
         }
 
         async function loadHistoryItem(id) {
@@ -2744,6 +2405,7 @@
             event.target.value = '';
         }
 
+        // ---------- UI Helpers & Navigation ----------
         function showToast(message, type) {
             if (type === undefined) type = 'info';
             var container = document.getElementById('toastContainer');
@@ -2829,7 +2491,6 @@
             setSpeechRate(0.85);
             loadHistoryFromStorage();
             updateTtsCacheCountUI();
-            initDropzoneEvents();
         });
     </script>
 </body>
