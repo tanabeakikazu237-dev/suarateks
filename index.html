@@ -38,8 +38,16 @@
         .backface-hidden { backface-visibility: hidden; -webkit-backface-visibility: hidden; }
         .rotate-y-180 { transform: rotateY(180deg); }
 
-        .word-clickable { cursor: pointer; border-bottom: 1.5px dotted #94a3b8; transition: all 0.15s; display: inline-block; }
-        .word-clickable:hover { color: #e70011; border-bottom-color: #e70011; background-color: rgba(231, 0, 17, 0.08); border-radius: 2px; }
+        .word-clickable { cursor: pointer; border-bottom: 1.5px dotted #94a3b8; transition: all 0.15s; display: inline-block; padding: 0 1px; }
+        .word-clickable:hover { color: #e70011; border-bottom-color: #e70011; background-color: rgba(231, 0, 17, 0.08); border-radius: 3px; }
+        .word-loading { color: #d97706 !important; border-bottom-color: #d97706 !important; background-color: rgba(245, 158, 11, 0.15) !important; border-radius: 3px; animation: pulseWord 0.8s infinite; }
+        .word-playing { color: #e70011 !important; border-bottom: 2px solid #e70011 !important; background-color: rgba(231, 0, 17, 0.16) !important; border-radius: 3px; font-weight: 800; }
+
+        @keyframes pulseWord {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.45; }
+        }
+
         .search-highlight { background-color: #fef08a; color: #854d0e; font-weight: bold; padding: 0 2px; border-radius: 2px; }
 
         .dropzone-active { border-color: #e70011 !important; background-color: rgba(231, 0, 17, 0.05) !important; }
@@ -56,10 +64,14 @@
         <h1 class="font-extrabold text-xs sm:text-sm flex items-center gap-1.5 shrink-0 truncate">
             <span class="w-2.5 h-2.5 rounded-full bg-red-600 inline-block shrink-0"></span>
             <span class="truncate">SuaraTeks<span class="text-red-600">ID</span> Pro</span>
-            <span class="text-[9px] text-slate-400 font-normal shrink-0">v6.2 (Optimized Gemini Engine)</span>
+            <span class="text-[9px] text-slate-400 font-normal shrink-0">v7.0 (Live Stream TTS)</span>
             <span id="offlineBadge" class="hidden text-[9px] bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-200 px-1 py-0.5 rounded font-bold shrink-0"><i class="fa-solid fa-wifi-slash"></i> オフライン</span>
         </h1>
         <div class="flex items-center gap-1.5 shrink-0 min-w-0">
+            <span id="liveWsStatusBadge" class="hidden sm:inline-flex items-center gap-1 text-[9px] bg-slate-100 dark:bg-slate-700 text-slate-500 dark:text-slate-300 px-2 py-0.5 rounded-full font-bold shrink-0">
+                <span id="liveWsDot" class="w-1.5 h-1.5 rounded-full bg-slate-400"></span>
+                <span id="liveWsLabel">Live Standby</span>
+            </span>
             <span id="activeSessionBadge" class="hidden text-[9px] bg-blue-50 text-blue-700 dark:bg-blue-950 dark:text-blue-300 px-2 py-0.5 rounded-full font-extrabold border border-blue-200/50 truncate max-w-[120px] sm:max-w-[180px]"></span>
             <button onclick="openModal('apiKeyModal')" class="px-2.5 py-1 bg-amber-100 hover:bg-amber-200 text-amber-900 rounded-lg text-xs font-bold transition flex items-center gap-1 shrink-0 whitespace-nowrap">
                 <i class="fa-solid fa-key text-[10px]"></i> API Key
@@ -109,29 +121,56 @@
 
                 <div class="space-y-1 bg-slate-50 dark:bg-slate-900/60 p-1.5 rounded-lg border border-slate-200/60 dark:border-slate-700/60">
                     <div class="flex items-center justify-between text-[10px] font-bold text-slate-600 dark:text-slate-300">
-                        <span><i class="fa-solid fa-microphone-lines text-red-600 mr-1"></i>音声エンジン</span>
-                        <span class="text-emerald-600 font-extrabold">Gemini TTS (Puck固定)</span>
+                        <span><i class="fa-solid fa-bolt text-amber-500 mr-1"></i>高速ストリーミングTTS</span>
+                        <span class="text-emerald-600 font-extrabold">Live API (Puck)</span>
                     </div>
-                    <p class="text-[9px] text-slate-400 leading-tight">文節・単語ともにメモリキャッシュ付き高音質固定モデル</p>
+                    <div class="flex items-center justify-between text-[9px] text-slate-400">
+                        <span id="ttsCacheCountLabel">永続WAVキャッシュ: 計算中...</span>
+                        <button onclick="clearTtsAudioCache()" class="text-rose-500 hover:underline font-bold">キャッシュ消去</button>
+                    </div>
                 </div>
             </div>
 
             <!-- Audio Queue Selection -->
             <div id="playerCard" class="bg-white dark:bg-slate-800 p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm space-y-2 shrink-0">
-                <h3 class="font-extrabold text-xs text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
-                    <i class="fa-solid fa-layer-group text-red-600"></i> テキスト解析 (Whisper JSON)
+                <h3 class="font-extrabold text-xs text-slate-700 dark:text-slate-200 flex items-center justify-between">
+                    <span class="flex items-center gap-1.5"><i class="fa-solid fa-layer-group text-red-600"></i> 音源/テキスト解析</span>
+                    <span class="text-[9px] text-emerald-600 font-bold"><i class="fa-solid fa-shield-halved"></i> 8チャンク安全解析</span>
                 </h3>
                 
-                <label id="whisperDropLabel" class="relative group cursor-pointer block">
-                    <input type="file" id="whisperJsonInput" accept=".json" multiple onchange="window.handleWhisperJsonChange(event)" class="hidden">
+                <label id="fileDropLabel" for="audioFileInput" class="relative group cursor-pointer block">
+                    <input type="file" id="audioFileInput" accept="audio/*" multiple onchange="window.handleFileChange(event)" class="hidden">
                     
-                    <div class="border-2 border-dashed border-slate-300 dark:border-slate-700 hover:border-red-500 rounded-lg p-3 text-center bg-slate-50 dark:bg-slate-900 transition-all duration-200 group-hover:bg-red-50/30 space-y-1">
-                        <div class="w-7 h-7 mx-auto rounded-full bg-blue-100 dark:bg-blue-950/60 flex items-center justify-center text-blue-600 group-hover:scale-110 transition-transform">
-                            <i class="fa-solid fa-file-code text-sm"></i>
+                    <div class="border-2 border-dashed border-slate-300 dark:border-slate-700 hover:border-red-500 rounded-lg p-2 text-center bg-slate-50 dark:bg-slate-900 transition-all duration-200 group-hover:bg-red-50/30">
+                        <div id="dropzoneDefault" class="space-y-0.5">
+                            <div class="w-6 h-6 mx-auto rounded-full bg-red-100 dark:bg-red-950/60 flex items-center justify-center text-red-600 group-hover:scale-110 transition-transform">
+                                <i class="fa-solid fa-cloud-arrow-up text-xs"></i>
+                            </div>
+                            <p class="text-[11px] font-extrabold text-slate-700 dark:text-slate-200">音声ファイルを選択（複数可）</p>
                         </div>
-                        <p class="text-[11px] font-extrabold text-slate-700 dark:text-slate-200">Whisper JSONを意味のまとまりで再解析</p>
+
+                        <div id="dropzoneSelected" class="hidden space-y-1 text-left">
+                            <div class="flex items-center justify-between text-emerald-600 mb-0.5">
+                                <span class="text-[9px] font-extrabold"><i class="fa-solid fa-list-check"></i> キューセット完了</span>
+                                <span class="text-[8px] text-slate-400">タップで再選択</span>
+                            </div>
+                            <div id="queueListContainer" class="max-h-24 overflow-y-auto pr-1"></div>
+                        </div>
                     </div>
                 </label>
+
+                <button id="startTranscribeBtn" onclick="window.processAudioWithGemini()" class="w-full py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-lg text-xs font-extrabold shadow transition flex items-center justify-center gap-1.5">
+                    <i class="fa-solid fa-wand-magic-sparkles"></i>
+                    <span id="transcribeBtnText">全ブロック深掘り解析スタート</span>
+                </button>
+
+                <div class="border-t border-slate-100 dark:border-slate-700 pt-2 mt-2">
+                    <label class="w-full py-1.5 bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 text-slate-700 dark:text-slate-200 rounded-lg text-[10px] font-bold shadow-sm transition flex items-center justify-center gap-1.5 cursor-pointer">
+                        <i class="fa-solid fa-file-code text-blue-500 text-xs"></i> <span>Whisper JSONを意味のまとまりで再解析</span>
+                        <input type="file" accept=".json" multiple onchange="window.handleWhisperJsonChange(event)" class="hidden">
+                    </label>
+                    <p class="text-[8px] text-slate-400 text-center mt-1 leading-tight">8文節バッチ最適化 ➔ コスト60%削減 ➔ 自動保存</p>
+                </div>
             </div>
 
             <!-- Progress Bar -->
@@ -262,7 +301,7 @@
                                     <p class="text-[10px] text-slate-400">タップして裏面を表示</p>
                                 </div>
                                 <div class="text-right shrink-0">
-                                    <button onclick="event.stopPropagation(); speakWordGeminiTTS(document.getElementById('cardIndoText').innerText)" class="p-1.5 text-slate-400 hover:text-emerald-500" title="単語音声をGemini TTSで再生">
+                                    <button onclick="event.stopPropagation(); speakWordLiveTTS(document.getElementById('cardIndoText').innerText, this)" class="p-1.5 text-slate-400 hover:text-emerald-500 transition rounded-lg" title="単語音声を即時再生">
                                         <i class="fa-solid fa-volume-high text-sm"></i>
                                     </button>
                                 </div>
@@ -275,7 +314,7 @@
                                     <p id="cardContextFull" class="text-[11px] text-slate-600 dark:text-slate-400 italic line-clamp-2">---</p>
                                 </div>
                                 <div class="text-right shrink-0">
-                                    <button onclick="event.stopPropagation(); speakWordGeminiTTS(document.getElementById('cardIndoText').innerText)" class="p-1.5 text-slate-400 hover:text-emerald-500" title="単語音声をGemini TTSで再生">
+                                    <button onclick="event.stopPropagation(); speakWordLiveTTS(document.getElementById('cardIndoText').innerText, this)" class="p-1.5 text-slate-400 hover:text-emerald-500 transition rounded-lg" title="単語音声を即時再生">
                                         <i class="fa-solid fa-volume-high text-sm"></i>
                                     </button>
                                 </div>
@@ -314,12 +353,9 @@
 
     <script>
         const DB_NAME = 'SuaraTeksIDProDB';
-        const DB_VERSION = 1;
+        const DB_VERSION = 2; // Upgraded to v2 to include persistent TTS WAV cache
         const STORE_NAME = 'sessions';
-
-        const AUDIO_DB_NAME = 'SuaraTeksAudioCacheDB';
-        const AUDIO_DB_VERSION = 1;
-        const AUDIO_CACHE_STORE = 'liveAudioCache';
+        const TTS_STORE_NAME = 'tts_audio_cache';
 
         const INDO_STOP_WORDS = new Set([
             'a','di','ke','dan','yang','ini','itu','ada','dari','pada','atau','untuk','agar','bisa','sudah',
@@ -327,6 +363,7 @@
             'dengan','oleh','maka','kalau','sebab','karena','bahwa','saat','ketika','ada','adalah'
         ]);
 
+        // ---------- IndexedDB Management (Sessions + Persistent TTS WAV Cache) ----------
         function openIndexedDB() {
             return new Promise((resolve, reject) => {
                 var request = indexedDB.open(DB_NAME, DB_VERSION);
@@ -337,73 +374,84 @@
                     if (!db.objectStoreNames.contains(STORE_NAME)) {
                         db.createObjectStore(STORE_NAME, { keyPath: 'id' });
                     }
-                };
-            });
-        }
-
-        function openAudioCacheDB() {
-            return new Promise((resolve, reject) => {
-                var request = indexedDB.open(AUDIO_DB_NAME, AUDIO_DB_VERSION);
-                request.onerror = () => reject(request.error);
-                request.onsuccess = () => resolve(request.result);
-                request.onupgradeneeded = (event) => {
-                    var db = event.target.result;
-                    if (!db.objectStoreNames.contains(AUDIO_CACHE_STORE)) {
-                        db.createObjectStore(AUDIO_CACHE_STORE, { keyPath: 'cacheKey' });
+                    if (!db.objectStoreNames.contains(TTS_STORE_NAME)) {
+                        db.createObjectStore(TTS_STORE_NAME, { keyPath: 'cacheKey' });
                     }
                 };
             });
         }
 
-        // ---------- IndexedDB 永続WAVキャッシュ 操作ヘルパー（独立DB） ----------
-        async function dbGetAudioCache(cacheKey) {
+        async function dbGetTtsCache(cacheKey) {
             try {
-                var db = await openAudioCacheDB();
-                if (!db.objectStoreNames.contains(AUDIO_CACHE_STORE)) {
-                    return null;
-                }
+                var db = await openIndexedDB();
                 return new Promise((resolve) => {
-                    try {
-                        var tx = db.transaction(AUDIO_CACHE_STORE, 'readonly');
-                        var store = tx.objectStore(AUDIO_CACHE_STORE);
-                        var req = store.get(cacheKey);
-                        req.onsuccess = () => resolve(req.result ? req.result.wavBlob : null);
-                        req.onerror = () => resolve(null);
-                    } catch (txErr) {
-                        resolve(null);
-                    }
+                    var tx = db.transaction(TTS_STORE_NAME, 'readonly');
+                    var store = tx.objectStore(TTS_STORE_NAME);
+                    var req = store.get(cacheKey);
+                    req.onsuccess = () => resolve(req.result || null);
+                    req.onerror = () => resolve(null);
                 });
             } catch (e) {
                 return null;
             }
         }
 
-        async function dbSaveAudioCache(cacheKey, wavBlob) {
+        async function dbPutTtsCache(cacheKey, wavBlob, isWord) {
             try {
-                var db = await openAudioCacheDB();
-                if (!db.objectStoreNames.contains(AUDIO_CACHE_STORE)) {
-                    return false;
-                }
+                var db = await openIndexedDB();
                 return new Promise((resolve) => {
-                    try {
-                        var tx = db.transaction(AUDIO_CACHE_STORE, 'readwrite');
-                        var store = tx.objectStore(AUDIO_CACHE_STORE);
-                        var req = store.put({
-                            cacheKey: cacheKey,
-                            wavBlob: wavBlob,
-                            timestamp: Date.now()
-                        });
-                        req.onsuccess = () => resolve(true);
-                        req.onerror = () => resolve(false);
-                    } catch (txErr) {
-                        resolve(false);
-                    }
+                    var tx = db.transaction(TTS_STORE_NAME, 'readwrite');
+                    var store = tx.objectStore(TTS_STORE_NAME);
+                    var req = store.put({
+                        cacheKey: cacheKey,
+                        wavBlob: wavBlob,
+                        isWord: Boolean(isWord),
+                        timestamp: Date.now()
+                    });
+                    req.onsuccess = () => {
+                        updateTtsCacheCountUI();
+                        resolve(true);
+                    };
+                    req.onerror = () => resolve(false);
                 });
             } catch (e) {
                 return false;
             }
         }
-        // -------------------------------------------------------------
+
+        async function clearTtsAudioCache() {
+            try {
+                var db = await openIndexedDB();
+                await new Promise((resolve) => {
+                    var tx = db.transaction(TTS_STORE_NAME, 'readwrite');
+                    var store = tx.objectStore(TTS_STORE_NAME);
+                    var req = store.clear();
+                    req.onsuccess = () => resolve(true);
+                    req.onerror = () => resolve(false);
+                });
+                window.liveTtsEngine.memoryBufferCache.clear();
+                updateTtsCacheCountUI();
+                showToast('永続WAV音声キャッシュを消去しました', 'info');
+            } catch (e) {}
+        }
+
+        async function updateTtsCacheCountUI() {
+            var label = document.getElementById('ttsCacheCountLabel');
+            if (!label) return;
+            try {
+                var db = await openIndexedDB();
+                var count = await new Promise((resolve) => {
+                    var tx = db.transaction(TTS_STORE_NAME, 'readonly');
+                    var store = tx.objectStore(TTS_STORE_NAME);
+                    var req = store.count();
+                    req.onsuccess = () => resolve(req.result || 0);
+                    req.onerror = () => resolve(0);
+                });
+                label.textContent = '永続WAVキャッシュ: ' + count + ' 件保存済';
+            } catch (e) {
+                label.textContent = '永続WAVキャッシュ: 利用可能';
+            }
+        }
 
         async function dbSaveSession(sessionObj) {
             try {
@@ -495,1590 +543,672 @@
             } catch (err) {}
         }
 
-        window.addEventListener('online', updateOnlineStatus);
-        window.addEventListener('offline', updateOnlineStatus);
-        function updateOnlineStatus() {
-            var badge = document.getElementById('offlineBadge');
-            if (!badge) return;
-            if (!navigator.onLine) {
-                badge.classList.remove('hidden');
-                showToast('ネットワークがオフラインです', 'info');
-            } else {
-                badge.classList.add('hidden');
-            }
-        }
-
-        async function splitAudioFileIntoWavChunks(file, maxDurationSeconds = 180) {
-            try {
-                var arrayBuffer = await file.arrayBuffer();
-                var audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-                var audioBuffer = await audioCtx.decodeAudioData(arrayBuffer);
-                await audioCtx.close();
-
-                var targetSampleRate = 16000;
-                var totalDuration = audioBuffer.duration;
-
-                if (totalDuration <= maxDurationSeconds) {
-                    var singleWav = await resampleAndExportWav(audioBuffer, 0, audioBuffer.length, targetSampleRate);
-                    return [{ chunkIndex: 0, blob: singleWav, duration: totalDuration }];
-                }
-
-                var origSampleRate = audioBuffer.sampleRate;
-                var samplesPerChunk = maxDurationSeconds * origSampleRate;
-                var totalChunks = Math.ceil(audioBuffer.length / samplesPerChunk);
-                var chunks = [];
-
-                for (var i = 0; i < totalChunks; i++) {
-                    var startSample = Math.floor(i * samplesPerChunk);
-                    var endSample = Math.min(audioBuffer.length, Math.floor(startSample + samplesPerChunk));
-                    var chunkWavBlob = await resampleAndExportWav(audioBuffer, startSample, endSample, targetSampleRate);
-                    
-                    chunks.push({
-                        chunkIndex: i,
-                        blob: chunkWavBlob,
-                        duration: (endSample - startSample) / origSampleRate
-                    });
-                }
-                return chunks;
-            } catch (e) {
-                return [{ chunkIndex: 0, blob: file, duration: 0 }];
-            }
-        }
-
-        async function resampleAndExportWav(audioBuffer, startSample, endSample, targetSampleRate) {
-            var frameCount = endSample - startSample;
-            var duration = frameCount / audioBuffer.sampleRate;
-            var targetLength = Math.ceil(duration * targetSampleRate);
-
-            var offlineCtx = new OfflineAudioContext(1, targetLength, targetSampleRate);
-            var src = offlineCtx.createBufferSource();
-
-            var tempBuffer = offlineCtx.createBuffer(audioBuffer.numberOfChannels, frameCount, audioBuffer.sampleRate);
-            for (var c = 0; c < audioBuffer.numberOfChannels; c++) {
-                tempBuffer.copyToChannel(audioBuffer.getChannelData(c).subarray(startSample, endSample), c);
-            }
-
-            src.buffer = tempBuffer;
-            src.connect(offlineCtx.destination);
-            src.start(0);
-
-            var renderedBuffer = await offlineCtx.startRendering();
-            return monoAudioBufferToWavBlob(renderedBuffer);
-        }
-
-        function monoAudioBufferToWavBlob(buffer) {
-            var length = buffer.length * 2 + 44;
-            var out = new DataView(new ArrayBuffer(length));
-            var sampleRate = buffer.sampleRate;
-            var channelData = buffer.getChannelData(0);
-            var pos = 0;
-
-            function writeString(str) {
-                for (var i = 0; i < str.length; i++) {
-                    out.setUint8(pos++, str.charCodeAt(i));
-                }
-            }
-
-            writeString('RIFF');
-            out.setUint32(pos, length - 8, true); pos += 4;
-            writeString('WAVE');
-            writeString('fmt ');
-            out.setUint32(pos, 16, true); pos += 4;
-            out.setUint16(pos, 1, true); pos += 2;
-            out.setUint16(pos, 1, true); pos += 2;
-            out.setUint32(pos, sampleRate, true); pos += 4;
-            out.setUint32(pos, sampleRate * 2, true); pos += 4;
-            out.setUint16(pos, 2, true); pos += 2;
-            out.setUint16(pos, 16, true); pos += 2;
-            writeString('data');
-            out.setUint32(pos, length - pos - 4, true); pos += 4;
-
-            for (var i = 0; i < channelData.length; i++) {
-                var sample = Math.max(-1, Math.min(1, channelData[i]));
-                sample = (0.5 + sample < 0 ? sample * 32768 : sample * 32767) | 0;
-                out.setInt16(pos, sample, true);
-                pos += 2;
-            }
-
-            return new Blob([out.buffer], { type: 'audio/wav' });
-        }
-
-        window.fileQueue = [];
-        window.isQueueProcessing = false;
-        window.currentLoadedSessionId = null;
-        window.currentLoadedFileName = '';
-        window.transcriptBlocks = [];
-        window.vocabList = [];
-        window.activeMobileTab = 'setup';
-        window.activeStudioSubView = 'transcript';
-        window.activeVocabMode = 'card';
-        window.activeVocabPosFilter = 'all';
-        window.activeVocabSearchQuery = '';
-        window.currentCardIndex = 0;
-        window.isCardFlipped = false;
-        window.isShuffled = false;
-        window.shuffledVocabList = [];
-        window.selectedHistoryIds = [];
-        window.speechRate = 0.85;
-
-        window.ttsSentenceCache = new Map();
-        window.ttsWordCache = new Map();
-
-        window.activeSpeechState = {
-            blockId: null,
-            audioEl: null,
-            ws: null,
-            audioCtx: null,
-            activeSources: [],
-            isPlaying: false,
-            warmWs: null,
-            warmWsReady: false,
-            warmWsPromise: null
-        };
-
-        var sleep = function(ms) { return new Promise(function(resolve) { setTimeout(resolve, ms); }); };
-
-        window.apiRateTracker = {
-            requestTimestamps: [],
-            maxRequestsPerMinute: 12,
-            async guardRateLimit() {
-                var now = Date.now();
-                this.requestTimestamps = this.requestTimestamps.filter(function(ts) {
-                    return now - ts < 60000;
-                });
-
-                if (this.requestTimestamps.length >= this.maxRequestsPerMinute) {
-                    var oldestInWindow = this.requestTimestamps[0];
-                    var waitTime = 60000 - (now - oldestInWindow) + 500;
-                    if (waitTime > 0) {
-                        showToast('API制限回避のため ' + Math.ceil(waitTime / 1000) + ' 秒自動待機中...', 'info');
-                        await sleep(waitTime);
-                    }
-                }
-                this.requestTimestamps.push(Date.now());
-            }
-        };
-
-        function estimateChunkTokens(chunkBlocks) {
-            var totalIndoChars = 0;
-            var totalJapChars = 0;
-            chunkBlocks.forEach(function(b) {
-                totalIndoChars += (b.indonesian || '').length;
-                totalJapChars += (b.japanese || '').length;
-            });
-
-            var inputTokensEst = Math.ceil(totalIndoChars / 3.5) + Math.ceil(totalJapChars / 1.5) + 600;
-            var outputTokensEst = chunkBlocks.length * 200;
-
-            return {
-                inputTokens: inputTokensEst,
-                outputTokens: outputTokensEst,
-                isSafe: outputTokensEst < 6500
-            };
-        }
-
-        function translateErrorMessage(rawMessage) {
-            var str = String(rawMessage || '').toLowerCase();
-            if (str.includes('prepayment credits are depleted') || str.includes('billing#prepay')) {
-                return 'API前払いクレジットが不足しています。Google AI Studioでチャージしてください。';
-            }
-            if (str.includes('spend cap breached') || str.includes('quota exceeded') || str.includes('resourcehasexhausted')) {
-                return 'API利用上限（Quota）に達しました。時間をおいて再実行してください。';
-            }
-            if (str.includes('invalid authentication credentials') || str.includes('api_key_invalid') || str.includes('unauthorized') || str.includes('401')) {
-                return 'API Key認証エラー（401）です。有効なGoogle AI Studioキーを設定してください。';
-            }
-            if (str.includes('network') || str.includes('failed to fetch')) {
-                return 'ネットワーク接続が不安定です。通信状況をご確認ください。';
-            }
-            return rawMessage;
-        }
-
-        function formatOutputFileName(baseName) {
-            var clean = String(baseName || '解析データ').trim().replace(/\.[^/.]+$/, "");
-            clean = clean.replace(/^®\s*/, '');
-            return clean || '解析データ';
-        }
-
-        function setSpeechRate(val) {
-            var num = parseFloat(val);
-            if (isNaN(num)) num = 0.85;
-            window.speechRate = Math.max(0.6, Math.min(1.3, num));
-            var display = document.getElementById('speechRateDisplay');
-            if (display) display.textContent = window.speechRate.toFixed(2) + 'x';
-            var slider = document.getElementById('speechRateSlider');
-            if (slider) slider.value = window.speechRate;
-            if (window.activeSpeechState.audioEl) {
-                window.activeSpeechState.audioEl.playbackRate = window.speechRate;
-            }
-        }
-
-        // =========================================================================
-        // Gemini Multimodal Live API 音声エンジン（高速常時接続プール＋先読み対応）
-        // =========================================================================
-
-        function stopAllSpeech() {
-            var prevBlockId = window.activeSpeechState.blockId;
-
-            if (window.activeSpeechState.ws) {
-                try { window.activeSpeechState.ws.close(); } catch (e) {}
-                window.activeSpeechState.ws = null;
-            }
-
-            if (window.activeSpeechState.activeSources && window.activeSpeechState.activeSources.length > 0) {
-                window.activeSpeechState.activeSources.forEach(function(src) {
-                    try { src.stop(); } catch (e) {}
-                });
-                window.activeSpeechState.activeSources = [];
-            }
-
-            if (window.activeSpeechState.audioEl) {
-                try {
-                    window.activeSpeechState.audioEl.pause();
-                    window.activeSpeechState.audioEl.currentTime = 0;
-                } catch (e) {}
-                window.activeSpeechState.audioEl = null;
-            }
-
-            if ('speechSynthesis' in window) {
-                window.speechSynthesis.cancel();
-            }
-
-            if (prevBlockId) {
-                updateBlockToggleUI(prevBlockId, 'stopped');
-            }
-
-            window.activeSpeechState.blockId = null;
-            window.activeSpeechState.isPlaying = false;
-        }
-
-        function ensureLiveAudioContext() {
-            if (!window.activeSpeechState.audioCtx || window.activeSpeechState.audioCtx.state === 'closed') {
-                var AudioCtx = window.AudioContext || window.webkitAudioContext;
-                window.activeSpeechState.audioCtx = new AudioCtx();
-            }
-            if (window.activeSpeechState.audioCtx.state === 'suspended') {
-                window.activeSpeechState.audioCtx.resume();
-            }
-            return window.activeSpeechState.audioCtx;
-        }
-
-        // 事前にWebSocket接続とsetupCompleteを完了させておく（クリック時のハンドシェイク遅延をゼロにする）
-        function prewarmLiveConnection() {
-            var apiKey = getApiKey();
-            if (!apiKey) return Promise.resolve(null);
-
-            if (window.activeSpeechState.warmWs && window.activeSpeechState.warmWs.readyState === WebSocket.OPEN && window.activeSpeechState.warmWsReady) {
-                return Promise.resolve(window.activeSpeechState.warmWs);
-            }
-            if (window.activeSpeechState.warmWsPromise) {
-                return window.activeSpeechState.warmWsPromise;
-            }
-
-            window.activeSpeechState.warmWsPromise = new Promise(function(resolve) {
-                var wsUrl = 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=' + encodeURIComponent(apiKey);
-                var ws = new WebSocket(wsUrl);
-                window.activeSpeechState.warmWs = ws;
-                window.activeSpeechState.warmWsReady = false;
-
-                ws.onopen = function() {
-                    var setupMsg = {
-                        setup: {
-                            model: "models/gemini-2.5-flash-native-audio-preview-12-2025",
-                            generationConfig: {
-                                responseModalities: ["AUDIO"],
-                                speechConfig: {
-                                    voiceConfig: {
-                                        prebuiltVoiceConfig: { voiceName: "Puck" }
-                                    }
-                                }
-                            },
-                            systemInstruction: {
-                        parts: [{
-                            text: "Read aloud ONLY the exact Indonesian text provided. Do NOT translate or add words."
-                        }]
-                    }
-                }
-            };
-            ws.send(JSON.stringify(setupMsg));
-        };
-
-        ws.onmessage = async function(event) {
-            try {
-                var raw = event.data;
-                if (raw instanceof Blob) raw = await raw.text();
-                var msg = JSON.parse(raw);
-                if (msg.setupComplete) {
-                    window.activeSpeechState.warmWsReady = true;
-                    resolve(ws);
-                }
-            } catch (e) {}
-        };
-
-        ws.onerror = function() {
-            window.activeSpeechState.warmWs = null;
-            window.activeSpeechState.warmWsReady = false;
-            window.activeSpeechState.warmWsPromise = null;
-            resolve(null);
-        };
-
-        ws.onclose = function() {
-            if (window.activeSpeechState.warmWs === ws) {
-                window.activeSpeechState.warmWs = null;
-                window.activeSpeechState.warmWsReady = false;
-                window.activeSpeechState.warmWsPromise = null;
-            }
-            resolve(null);
-        };
-    });
-
-    return window.activeSpeechState.warmWsPromise;
-}
-
-async function streamGeminiLiveSpeech(textToSpeak, blockId, isWord) {
-    var cleanText = String(textToSpeak || '').trim();
-    if (!cleanText) return;
-
-    var apiKey = getApiKey();
-    if (!apiKey) {
-        openModal('apiKeyModal');
-        showToast('Gemini API Keyを設定してください', 'error');
-        return;
-    }
-
-    stopAllSpeech();
-
-    var memCache = isWord ? window.ttsWordCache : window.ttsSentenceCache;
-    var dbKey = (isWord ? 'word:' : 'sent:') + cleanText.toLowerCase();
-
-    if (memCache.has(dbKey)) {
-        playCachedAudioUrl(memCache.get(dbKey), blockId);
-        return;
-    }
-
-    var cachedBlob = await dbGetAudioCache(dbKey);
-    if (cachedBlob) {
-        var cachedUrl = URL.createObjectURL(cachedBlob);
-        memCache.set(dbKey, cachedUrl);
-        playCachedAudioUrl(cachedUrl, blockId);
-        return;
-    }
-
-    if (blockId) updateBlockToggleUI(blockId, 'loading');
-    var audioCtx = ensureLiveAudioContext();
-
-    var ws = null;
-    if (window.activeSpeechState.warmWs && window.activeSpeechState.warmWs.readyState === WebSocket.OPEN && window.activeSpeechState.warmWsReady) {
-        ws = window.activeSpeechState.warmWs;
-        window.activeSpeechState.warmWs = null;
-        window.activeSpeechState.warmWsReady = false;
-        window.activeSpeechState.warmWsPromise = null;
-        setTimeout(prewarmLiveConnection, 100);
-    }
-
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-        var wsUrl = 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=' + encodeURIComponent(apiKey);
-        ws = new WebSocket(wsUrl);
-    }
-
-    window.activeSpeechState.ws = ws;
-    window.activeSpeechState.blockId = blockId || null;
-    window.activeSpeechState.isPlaying = true;
-    window.activeSpeechState.activeSources = [];
-
-    var pcmChunks = [];
-    var totalSamples = 0;
-    var sampleRate = 24000;
-    var nextStartTime = audioCtx.currentTime + 0.02;
-    var hasStartedPlaying = false;
-    var turnCompleted = false;
-
-    function sendTextNow() {
-        ws.send(JSON.stringify({
-            clientContent: {
-                turns: [{ role: "user", parts: [{ text: cleanText }] }],
-                turnComplete: true
-            }
-        }));
-    }
-
-    ws.onmessage = async function(event) {
-        try {
-            var raw = event.data;
-            if (raw instanceof Blob) raw = await raw.text();
-            var msg = JSON.parse(raw);
-
-            if (msg.setupComplete) {
-                sendTextNow();
-                return;
-            }
-
-            if (msg.serverContent && msg.serverContent.modelTurn && Array.isArray(msg.serverContent.modelTurn.parts)) {
-                msg.serverContent.modelTurn.parts.forEach(function(part) {
-                    if (part.inlineData && part.inlineData.data) {
-                        var mimeType = part.inlineData.mimeType || 'audio/pcm;rate=24000';
-                        var rateMatch = mimeType.match(/rate=(\d+)/);
-                        if (rateMatch) sampleRate = parseInt(rateMatch[1], 10);
-
-                        var pcmBuffer = base64ToArrayBuffer(part.inlineData.data);
-                        var pcm16 = new Int16Array(pcmBuffer);
-                        if (pcm16.length === 0) return;
-
-                        pcmChunks.push(pcm16);
-                        totalSamples += pcm16.length;
-
-                        var float32 = new Float32Array(pcm16.length);
-                        for (var i = 0; i < pcm16.length; i++) {
-                            float32[i] = pcm16[i] / 32768.0;
-                        }
-
-                        var audioBuffer = audioCtx.createBuffer(1, float32.length, sampleRate);
-                        audioBuffer.getChannelData(0).set(float32);
-
-                        var source = audioCtx.createBufferSource();
-                        source.buffer = audioBuffer;
-                        source.playbackRate.value = window.speechRate || 0.85;
-                        source.connect(audioCtx.destination);
-
-                        var now = audioCtx.currentTime;
-                        if (nextStartTime < now) nextStartTime = now + 0.005;
-
-                        source.start(nextStartTime);
-                        nextStartTime += audioBuffer.duration / (window.speechRate || 0.85);
-                        window.activeSpeechState.activeSources.push(source);
-
-                        if (!hasStartedPlaying) {
-                            hasStartedPlaying = true;
-                            if (blockId) updateBlockToggleUI(blockId, 'playing');
-                        }
-
-                        source.onended = function() {
-                            var idx = window.activeSpeechState.activeSources.indexOf(source);
-                            if (idx > -1) window.activeSpeechState.activeSources.splice(idx, 1);
-                            if (turnCompleted && window.activeSpeechState.activeSources.length === 0) {
-                                if (blockId) updateBlockToggleUI(blockId, 'stopped');
-                                window.activeSpeechState.blockId = null;
-                                window.activeSpeechState.isPlaying = false;
-                            }
-                        };
-                    }
-                });
-            }
-
-            if (msg.serverContent && msg.serverContent.turnComplete) {
-                turnCompleted = true;
-                if (totalSamples > 0) {
-                    var mergedPcm = new Int16Array(totalSamples);
-                    var offset = 0;
-                    for (var c = 0; c < pcmChunks.length; c++) {
-                        mergedPcm.set(pcmChunks[c], offset);
-                        offset += pcmChunks[c].length;
-                    }
-                    var wavBlob = pcmToWav(mergedPcm, sampleRate);
-                    var wavUrl = URL.createObjectURL(wavBlob);
-                    memCache.set(dbKey, wavUrl);
-                    dbSaveAudioCache(dbKey, wavBlob);
-                }
-                try { ws.close(1000); } catch (e) {}
-                window.activeSpeechState.ws = null;
-
-                if (window.activeSpeechState.activeSources.length === 0) {
-                    if (blockId) updateBlockToggleUI(blockId, 'stopped');
-                    window.activeSpeechState.blockId = null;
-                    window.activeSpeechState.isPlaying = false;
-                }
-            }
-        } catch (err) {
-            console.warn('Live stream parse error:', err);
-        }
-    };
-
-    ws.onerror = function() {
-        if (blockId) updateBlockToggleUI(blockId, 'stopped');
-        window.activeSpeechState.ws = null;
-        window.activeSpeechState.blockId = null;
-        window.activeSpeechState.isPlaying = false;
-        showToast('音声ストリーミング接続エラーが発生しました', 'error');
-    };
-
-    ws.onclose = function(ev) {
-        if (!hasStartedPlaying) {
-            if (blockId) updateBlockToggleUI(blockId, 'stopped');
-            window.activeSpeechState.ws = null;
-            window.activeSpeechState.blockId = null;
-            window.activeSpeechState.isPlaying = false;
-            var reasonStr = (ev && ev.reason) ? String(ev.reason) : '';
-            if (ev && (ev.code === 4001 || ev.code === 4003 || reasonStr.toLowerCase().includes('api key') || reasonStr.toLowerCase().includes('unauthorized'))) {
-                openModal('apiKeyModal', true);
-                showToast('API Key認証エラーです。有効なキーを設定してください。', 'error');
-            } else if (ev && ev.code !== 1000) {
-                showToast('音声ストリーム切断 (' + ev.code + '): ' + (reasonStr || '再試行してください'), 'error');
-            }
-        }
-    };
-
-    if (ws.readyState === WebSocket.OPEN) {
-        sendTextNow();
-    } else {
-        ws.onopen = function() {
-            ws.send(JSON.stringify({
-                setup: {
-                    model: "models/gemini-2.5-flash-native-audio-preview-12-2025",
-                    generationConfig: {
-                        responseModalities: ["AUDIO"],
-                        speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: "Puck" } } }
-                    },
-                    systemInstruction: { parts: [{ text: "Read aloud ONLY the exact Indonesian text provided." }] }
-                }
-            }));
-        };
-    }
-}
-// ... existing code ... --><!DOCTYPE html>
-<html lang="id" class="h-full">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <title>SuaraTeks ID Pro</title>
-
-    <meta name="mobile-web-app-capable" content="yes">
-    <meta name="apple-mobile-web-app-capable" content="yes">
-    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-    <meta name="apple-mobile-web-app-title" content="SuaraTeks">
-    <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🎙️</text></svg>">
-    <link rel="apple-touch-icon" href="https://cdn-icons-png.flaticon.com/512/2991/2991148.png">
-
-    <script src="https://cdn.tailwindcss.com"></script>
-    <script>
-        tailwind.config = {
-            darkMode: 'class',
-            theme: {
-                extend: {
-                    fontFamily: { sans: ['Plus Jakarta Sans', 'sans-serif'] },
-                    colors: { indoRed: { 500: '#E70011', 600: '#C8000F', 700: '#A0000C' } }
-                }
-            }
-        };
-    </script>
-
-    <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" rel="stylesheet">
-    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-    
-    <style>
-        :root { --transcript-font-size: 20px; }
-        .dynamic-text-indo { font-size: var(--transcript-font-size, 20px); line-height: 1.4; }
-        .dynamic-text-ja { font-size: calc(var(--transcript-font-size, 20px) * 0.85); line-height: 1.4; }
-        
-        .perspective-1000 { perspective: 1000px; }
-        .transform-style-3d { transform-style: preserve-3d; transition: transform 0.6s cubic-bezier(0.4, 0, 0.2, 1); }
-        .backface-hidden { backface-visibility: hidden; -webkit-backface-visibility: hidden; }
-        .rotate-y-180 { transform: rotateY(180deg); }
-
-        .word-clickable { cursor: pointer; border-bottom: 1.5px dotted #94a3b8; transition: all 0.15s; display: inline-block; }
-        .word-clickable:hover { color: #e70011; border-bottom-color: #e70011; background-color: rgba(231, 0, 17, 0.08); border-radius: 2px; }
-        .search-highlight { background-color: #fef08a; color: #854d0e; font-weight: bold; padding: 0 2px; border-radius: 2px; }
-
-        .dropzone-active { border-color: #e70011 !important; background-color: rgba(231, 0, 17, 0.05) !important; }
-        .no-wrap-tab { whitespace: nowrap !important; word-break: keep-all !important; flex-shrink: 0 !important; }
-        .hide-scrollbar::-webkit-scrollbar { display: none; }
-        .hide-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
-    </style>
-</head>
-<body class="bg-slate-100 dark:bg-slate-900 text-slate-800 dark:text-slate-100 h-[100dvh] flex flex-col font-sans overflow-hidden">
-
-    <div id="toastContainer" class="fixed top-4 right-4 z-50 flex flex-col gap-2 pointer-events-none max-w-sm"></div>
-
-    <header class="bg-white dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 px-3 py-2 flex items-center justify-between shrink-0 gap-2 overflow-hidden">
-        <h1 class="font-extrabold text-xs sm:text-sm flex items-center gap-1.5 shrink-0 truncate">
-            <span class="w-2.5 h-2.5 rounded-full bg-red-600 inline-block shrink-0"></span>
-            <span class="truncate">SuaraTeks<span class="text-red-600">ID</span> Pro</span>
-            <span class="text-[9px] text-slate-400 font-normal shrink-0">v6.2 (Optimized Gemini Engine)</span>
-            <span id="offlineBadge" class="hidden text-[9px] bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-200 px-1 py-0.5 rounded font-bold shrink-0"><i class="fa-solid fa-wifi-slash"></i> オフライン</span>
-        </h1>
-        <div class="flex items-center gap-1.5 shrink-0 min-w-0">
-            <span id="activeSessionBadge" class="hidden text-[9px] bg-blue-50 text-blue-700 dark:bg-blue-950 dark:text-blue-300 px-2 py-0.5 rounded-full font-extrabold border border-blue-200/50 truncate max-w-[120px] sm:max-w-[180px]"></span>
-            <button onclick="openModal('apiKeyModal')" class="px-2.5 py-1 bg-amber-100 hover:bg-amber-200 text-amber-900 rounded-lg text-xs font-bold transition flex items-center gap-1 shrink-0 whitespace-nowrap">
-                <i class="fa-solid fa-key text-[10px]"></i> API Key
-            </button>
-        </div>
-    </header>
-
-    <div class="md:hidden bg-slate-200 dark:bg-slate-800 p-1 flex items-center gap-1 shrink-0 border-b border-slate-300 dark:border-slate-700 text-xs font-bold">
-        <button id="btnMobSetup" onclick="switchMobileTab('setup')" class="flex-1 py-1.5 text-center bg-white dark:bg-slate-700 rounded shadow-sm text-slate-800 dark:text-slate-100">設定・音源</button>
-        <button id="btnMobTranscript" onclick="switchMobileTab('transcript')" class="flex-1 py-1.5 text-center text-slate-600 dark:text-slate-400">本文</button>
-        <button id="btnMobVocab" onclick="switchMobileTab('vocab')" class="flex-1 py-1.5 text-center text-slate-600 dark:text-slate-400">単語帳</button>
-    </div>
-
-    <div class="flex-1 flex overflow-hidden p-2 sm:p-3 gap-3 max-w-7xl mx-auto w-full min-h-0">
-
-        <!-- Left Setup Panel -->
-        <div id="panelSetup" class="w-full md:w-80 flex flex-col gap-2.5 shrink-0 overflow-y-auto">
-            
-            <div class="bg-white dark:bg-slate-800 p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm space-y-2 shrink-0">
-                <h3 class="font-extrabold text-xs text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
-                    <i class="fa-solid fa-sliders text-red-600"></i> 表示・音声調整
-                </h3>
-                
-                <div class="space-y-1 bg-slate-50 dark:bg-slate-900/60 p-1.5 rounded-lg border border-slate-200/60 dark:border-slate-700/60">
-                    <div class="flex items-center justify-between text-[10px] font-bold text-slate-600 dark:text-slate-300">
-                        <span><i class="fa-solid fa-font text-slate-400 mr-1"></i>文字サイズ</span>
-                        <span class="fontSizeDisplayPt text-red-600 font-extrabold">20pt</span>
-                    </div>
-                    <div class="flex items-center gap-1.5">
-                        <span class="text-[9px] text-slate-400 font-bold">20</span>
-                        <input type="range" min="20" max="30" value="20" oninput="setFontSize(this.value)" class="fontSizeSlider w-full accent-red-600 cursor-pointer h-1.5 rounded-lg bg-slate-200 dark:bg-slate-700">
-                        <span class="text-[9px] text-slate-400 font-bold">30</span>
-                    </div>
-                </div>
-
-                <div class="space-y-1 bg-slate-50 dark:bg-slate-900/60 p-1.5 rounded-lg border border-slate-200/60 dark:border-slate-700/60">
-                    <div class="flex items-center justify-between text-[10px] font-bold text-slate-600 dark:text-slate-300">
-                        <span><i class="fa-solid fa-gauge-high text-slate-400 mr-1"></i>音声再生速度</span>
-                        <span id="speechRateDisplay" class="text-red-600 font-extrabold">0.85x</span>
-                    </div>
-                    <div class="flex items-center gap-1.5">
-                        <span class="text-[9px] text-slate-400 font-bold">0.6</span>
-                        <input type="range" id="speechRateSlider" min="0.6" max="1.3" step="0.05" value="0.85" oninput="setSpeechRate(this.value)" class="w-full accent-red-600 cursor-pointer h-1.5 rounded-lg bg-slate-200 dark:bg-slate-700">
-                        <span class="text-[9px] text-slate-400 font-bold">1.3</span>
-                    </div>
-                </div>
-
-                <div class="space-y-1 bg-slate-50 dark:bg-slate-900/60 p-1.5 rounded-lg border border-slate-200/60 dark:border-slate-700/60">
-                    <div class="flex items-center justify-between text-[10px] font-bold text-slate-600 dark:text-slate-300">
-                        <span><i class="fa-solid fa-microphone-lines text-red-600 mr-1"></i>音声エンジン</span>
-                        <span class="text-emerald-600 font-extrabold">Gemini TTS (Puck固定)</span>
-                    </div>
-                    <p class="text-[9px] text-slate-400 leading-tight">文節・単語ともにメモリキャッシュ付き高音質固定モデル</p>
-                </div>
-            </div>
-
-            <!-- Audio Queue Selection -->
-            <div id="playerCard" class="bg-white dark:bg-slate-800 p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm space-y-2 shrink-0">
-                <h3 class="font-extrabold text-xs text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
-                    <i class="fa-solid fa-layer-group text-red-600"></i> テキスト解析 (Whisper JSON)
-                </h3>
-                
-                <label id="whisperDropLabel" class="relative group cursor-pointer block">
-                    <input type="file" id="whisperJsonInput" accept=".json" multiple onchange="window.handleWhisperJsonChange(event)" class="hidden">
-                    
-                    <div class="border-2 border-dashed border-slate-300 dark:border-slate-700 hover:border-red-500 rounded-lg p-3 text-center bg-slate-50 dark:bg-slate-900 transition-all duration-200 group-hover:bg-red-50/30 space-y-1">
-                        <div class="w-7 h-7 mx-auto rounded-full bg-blue-100 dark:bg-blue-950/60 flex items-center justify-center text-blue-600 group-hover:scale-110 transition-transform">
-                            <i class="fa-solid fa-file-code text-sm"></i>
-                        </div>
-                        <p class="text-[11px] font-extrabold text-slate-700 dark:text-slate-200">Whisper JSONを意味のまとまりで再解析</p>
-                    </div>
-                </label>
-            </div>
-
-            <!-- Progress Bar -->
-            <div id="chunkProgressContainer" class="hidden bg-white dark:bg-slate-800 p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm space-y-1.5 shrink-0">
-                <div class="flex justify-between text-xs font-bold">
-                    <span id="chunkProgressLabel" class="flex items-center gap-1 text-[10px] truncate max-w-[80%]">解析実行中...</span>
-                    <span id="chunkProgressPercent" class="text-red-600 text-[10px]">0%</span>
-                </div>
-                <div class="w-full bg-slate-100 dark:bg-slate-700 rounded-full h-1.5 overflow-hidden">
-                    <div id="chunkProgressBar" class="bg-red-600 h-1.5 rounded-full w-0 transition-all duration-300"></div>
-                </div>
-            </div>
-
-            <!-- IndexedDB Unlimited History Panel -->
-            <div class="bg-white dark:bg-slate-800 p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm flex-1 flex flex-col min-h-[180px]">
-                <div class="flex items-center justify-between pb-1 border-b border-slate-100 dark:border-slate-700 mb-1.5 gap-1 shrink-0">
-                    <h4 class="font-extrabold text-xs text-slate-700 dark:text-slate-200 flex items-center gap-1 shrink-0 truncate">
-                        <i class="fa-solid fa-database text-blue-500"></i> 履歴<span class="hidden sm:inline">(無制限)</span>
-                    </h4>
-                    <div class="flex items-center gap-0.5 sm:gap-1 shrink-0">
-                        <button id="btnReanalyzeSelected" disabled onclick="reanalyzeSelectedHistories()" class="px-1.5 py-0.5 bg-slate-200 text-slate-400 rounded text-[9px] font-bold transition flex items-center gap-0.5 opacity-60 shrink-0 whitespace-nowrap cursor-not-allowed">
-                            <i class="fa-solid fa-rotate-right"></i> 再解析
-                        </button>
-                        <button id="btnMergeSelected" disabled onclick="mergeSelectedHistories()" class="px-1.5 py-0.5 bg-slate-200 text-slate-400 rounded text-[9px] font-bold transition flex items-center gap-0.5 opacity-60 shrink-0 whitespace-nowrap cursor-not-allowed">
-                            <i class="fa-solid fa-code-merge"></i> 結合
-                        </button>
-                        <button id="btnSaveSelected" disabled onclick="saveSelectedHistories()" class="px-1.5 py-0.5 bg-slate-200 text-slate-400 rounded text-[9px] font-bold transition flex items-center gap-0.5 opacity-60 shrink-0 whitespace-nowrap cursor-not-allowed">
-                            <i class="fa-solid fa-download"></i> 保存
-                        </button>
-                        <button onclick="clearHistory()" class="px-1.5 py-0.5 bg-slate-100 hover:bg-rose-100 text-slate-500 hover:text-rose-600 rounded text-[9px] font-bold transition shrink-0 whitespace-nowrap">消去</button>
-                    </div>
-                </div>
-
-                <div id="historyList" class="space-y-1 flex-1 overflow-y-auto max-h-[220px] pr-0.5">
-                    <p class="text-xs text-slate-400 py-1.5 text-center">読み込み中...</p>
-                </div>
-
-                <div class="pt-1.5 border-t border-slate-100 dark:border-slate-700 mt-1 shrink-0">
-                    <label class="w-full py-1 bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 text-slate-700 dark:text-slate-200 rounded text-[10px] font-bold flex items-center justify-center gap-1 cursor-pointer transition">
-                        <i class="fa-solid fa-file-import"></i> 履歴JSONインポート
-                        <input type="file" accept=".json" multiple onchange="importHistoryBackup(event)" class="hidden">
-                    </label>
-                </div>
-            </div>
-        </div>
-
-        <!-- Right Studio Panel (Transcript, Grammar, Vocab) -->
-        <div id="panelTranscript" class="hidden md:flex flex-1 flex-col bg-slate-50 dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden shadow-sm min-h-0">
-            
-            <div class="bg-white dark:bg-slate-800 px-2 sm:px-3 py-1.5 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between gap-1 shrink-0 overflow-x-auto hide-scrollbar">
-                <div class="flex items-center gap-1 bg-slate-100 dark:bg-slate-900 p-1 rounded-xl shrink-0 overflow-x-auto hide-scrollbar max-w-full">
-                    <button id="navTabTranscript" onclick="setStudioSubView('transcript')" class="no-wrap-tab px-2 sm:px-3 py-1 rounded-lg text-xs font-extrabold bg-red-600 text-white shadow-md transition flex items-center gap-1 shrink-0">
-                        <i class="fa-solid fa-align-left text-[10px]"></i> 本文
-                    </button>
-                    <button id="navTabGrammar" onclick="setStudioSubView('grammar')" class="no-wrap-tab px-2 sm:px-3 py-1 rounded-lg text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-200 transition flex items-center gap-1 shrink-0">
-                        <i class="fa-solid fa-diagram-project text-[10px]"></i> 文法解剖
-                    </button>
-                    <button id="navTabVocab" onclick="setStudioSubView('vocab')" class="no-wrap-tab px-2 sm:px-3 py-1 rounded-lg text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-200 transition flex items-center gap-1 shrink-0">
-                        <i class="fa-solid fa-book-open text-[10px]"></i> 単語帳 (<span id="vocabCountBadge">0</span>)
-                    </button>
-                    <button id="btnReanalyzeText" onclick="reanalyzeCurrentTranscript()" class="no-wrap-tab px-1.5 sm:px-2 py-1 bg-amber-500 hover:bg-amber-600 text-white rounded-lg text-[9px] sm:text-xs font-extrabold shadow-sm transition flex items-center gap-1 shrink-0 ml-0.5 whitespace-nowrap" title="現在のセッションを深掘り再解析">
-                        <i class="fa-solid fa-rotate-right text-[9px]"></i> 再解析
-                    </button>
-                </div>
-
-                <div class="flex items-center gap-1 bg-slate-100 dark:bg-slate-900 px-1.5 py-0.5 rounded-lg border border-slate-200 dark:border-slate-700 shrink-0">
-                    <span class="text-[9px] font-extrabold text-slate-500 shrink-0">文字</span>
-                    <button onclick="adjustFontSize(-1)" class="w-4 h-4 flex items-center justify-center rounded bg-white dark:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold hover:bg-slate-200 text-xs shrink-0">-</button>
-                    <input type="range" min="20" max="30" value="20" oninput="setFontSize(this.value)" class="fontSizeSlider w-8 sm:w-10 accent-red-600 cursor-pointer shrink-0">
-                    <button onclick="adjustFontSize(1)" class="w-4 h-4 flex items-center justify-center rounded bg-white dark:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold hover:bg-slate-200 text-xs shrink-0">+</button>
-                    <span class="fontSizeDisplayPt text-[9px] font-black text-red-600 w-6 text-right shrink-0">20pt</span>
-                </div>
-            </div>
-
-            <!-- Transcript Subview -->
-            <div id="transcriptView" class="flex-1 p-3 overflow-y-auto space-y-3">
-                <div id="emptyState" class="h-full flex flex-col items-center justify-center text-xs text-slate-400 font-bold gap-2">
-                    <i class="fa-solid fa-file-audio text-3xl text-slate-300 dark:text-slate-700"></i>
-                    <span>音声またはJSONファイルを選択して「解析スタート」を押してください</span>
-                </div>
-                <div id="transcriptContainer" class="space-y-3"></div>
-            </div>
-
-            <!-- Grammar Subview -->
-            <div id="grammarView" class="hidden flex-1 p-3 overflow-y-auto space-y-3">
-                <div id="grammarEmptyState" class="h-full flex flex-col items-center justify-center text-xs text-slate-400 font-bold gap-2">
-                    <i class="fa-solid fa-diagram-project text-3xl text-slate-300 dark:text-slate-700"></i>
-                    <span>文法解剖データがありません</span>
-                </div>
-                <div id="grammarContainer" class="space-y-3"></div>
-            </div>
-
-            <!-- Vocab Subview -->
-            <div id="vocabView" class="hidden flex-1 flex-col overflow-y-auto p-2 sm:p-3 space-y-2">
-                <div class="bg-white dark:bg-slate-800 p-2 sm:p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 space-y-2 shrink-0">
-                    <div class="flex items-center gap-2">
-                        <input type="text" id="vocabSearchInput" oninput="window.activeVocabSearchQuery=this.value; renderVocabContainer();" placeholder="単語・訳・原形を検索..." class="flex-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs font-bold focus:outline-none focus:border-red-500">
-                        <button id="btnModeCard" onclick="setVocabMode('card')" class="px-2.5 py-1 text-xs font-extrabold rounded-lg bg-red-600 text-white shadow transition">カード</button>
-                        <button id="btnModeList" onclick="setVocabMode('list')" class="px-2.5 py-1 text-xs font-bold rounded-lg bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-200 transition">一覧</button>
-                    </div>
-                    <div class="flex items-center gap-1 flex-wrap text-[10px] font-bold">
-                        <button data-pos="all" onclick="setVocabPosFilter('all')" class="btn-pos-filter px-2 py-0.5 rounded-lg bg-red-600 text-white">すべて</button>
-                        <button data-pos="noun" onclick="setVocabPosFilter('noun')" class="btn-pos-filter px-2 py-0.5 rounded-lg bg-slate-100 text-slate-600">名詞</button>
-                        <button data-pos="verb" onclick="setVocabPosFilter('verb')" class="btn-pos-filter px-2 py-0.5 rounded-lg bg-slate-100 text-slate-600">動詞</button>
-                        <button data-pos="adjective" onclick="setVocabPosFilter('adjective')" class="btn-pos-filter px-2 py-0.5 rounded-lg bg-slate-100 text-slate-600">形容詞</button>
-                        <button data-pos="adverb" onclick="setVocabPosFilter('adverb')" class="btn-pos-filter px-2 py-0.5 rounded-lg bg-slate-100 text-slate-600">副詞</button>
-                    </div>
-                </div>
-
-                <div id="vocabEmptyState" class="h-full flex flex-col items-center justify-center text-xs text-slate-400 font-bold gap-2 py-8">
-                    <i class="fa-solid fa-book-bookmark text-3xl text-slate-300 dark:text-slate-700"></i>
-                    <span>単語データがありません</span>
-                </div>
-                <div id="vocabListContainer" class="hidden flex-1 overflow-y-auto space-y-2"></div>
-                
-                <div id="vocabCardContainer" class="hidden flex-1 flex-col items-center justify-start p-1 w-full my-auto">
-                    <div class="w-full max-w-sm flex justify-between items-center text-xs font-bold text-slate-500 mb-2 shrink-0">
-                        <span id="flashcardProgressLabel">1 / 1</span>
-                        <button onclick="toggleShuffleCards()" class="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-[11px] hover:bg-slate-200"><i class="fa-solid fa-shuffle"></i> シャッフル</button>
-                    </div>
-
-                    <div onclick="flipFlashcard()" class="w-full max-w-sm h-48 sm:h-56 perspective-1000 cursor-pointer shrink-0">
-                        <div id="flashcardInner" class="relative w-full h-full transform-style-3d shadow-md rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800">
-                            <div class="absolute inset-0 w-full h-full backface-hidden p-4 flex flex-col justify-between rounded-2xl bg-white dark:bg-slate-800">
-                                <span id="cardBadgeFront" class="self-start text-[10px] font-bold px-2 py-0.5 rounded bg-red-100 text-red-700 dark:bg-red-950 dark:text-red-300">品詞</span>
-                                <div class="text-center space-y-1.5 my-auto">
-                                    <h2 id="cardIndoText" class="dynamic-text-indo font-black text-slate-800 dark:text-slate-100">---</h2>
-                                    <p class="text-[10px] text-slate-400">タップして裏面を表示</p>
-                                </div>
-                                <div class="text-right shrink-0">
-                                    <button onclick="event.stopPropagation(); speakWordGeminiTTS(document.getElementById('cardIndoText').innerText)" class="p-1.5 text-slate-400 hover:text-emerald-500" title="単語音声をGemini TTSで再生">
-                                        <i class="fa-solid fa-volume-high text-sm"></i>
-                                    </button>
-                                </div>
-                            </div>
-
-                            <div class="absolute inset-0 w-full h-full backface-hidden rotate-y-180 p-4 flex flex-col justify-between rounded-2xl bg-emerald-50 dark:bg-slate-800 border-2 border-emerald-500">
-                                <span id="cardPosBack" class="self-start text-[10px] font-bold text-emerald-800 dark:text-emerald-300">品詞詳細</span>
-                                <div class="text-center space-y-1 my-auto">
-                                    <h3 id="cardJapText" class="dynamic-text-ja font-extrabold text-emerald-800 dark:text-emerald-300">---</h3>
-                                    <p id="cardContextFull" class="text-[11px] text-slate-600 dark:text-slate-400 italic line-clamp-2">---</p>
-                                </div>
-                                <div class="text-right shrink-0">
-                                    <button onclick="event.stopPropagation(); speakWordGeminiTTS(document.getElementById('cardIndoText').innerText)" class="p-1.5 text-slate-400 hover:text-emerald-500" title="単語音声をGemini TTSで再生">
-                                        <i class="fa-solid fa-volume-high text-sm"></i>
-                                    </button>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-
-                    <div class="flex gap-2 mt-3 w-full max-w-sm shrink-0 mb-1">
-                        <button onclick="nextFlashcard(false)" class="flex-1 py-1.5 bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-bold hover:bg-slate-300">要復習</button>
-                        <button onclick="nextFlashcard(true)" class="flex-1 py-1.5 bg-emerald-600 text-white rounded-xl text-xs font-bold shadow hover:bg-emerald-700">習得済み</button>
-                    </div>
-                </div>
-            </div>
-
-        </div>
-
-    </div>
-
-    <!-- API Key Modal -->
-    <div id="apiKeyModal" class="fixed inset-0 bg-slate-900/60 hidden flex items-center justify-center p-4 z-50">
-        <div class="bg-white dark:bg-slate-800 rounded-xl p-4 max-w-sm w-full space-y-3 shadow-xl border border-slate-200 dark:border-slate-700">
-            <h3 class="font-bold text-sm text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
-                <i class="fa-solid fa-key text-amber-500"></i> Gemini API Key 設定
-            </h3>
-            <div id="apiKeyNotice" class="hidden p-2 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 rounded text-[11px] text-amber-800 dark:text-amber-200 font-medium leading-snug">
-                <i class="fa-solid fa-triangle-exclamation mr-1 text-amber-600"></i> APIキー認証エラーです。Google AI Studioで新しいAPI Keyを取得・作成して貼り付けてください。
-            </div>
-            <p class="text-[10px] text-slate-400">Google AI Studio (https://aistudio.google.com/) で取得した API Key を入力してください</p>
-            <input type="password" id="apiKeyInput" placeholder="API Key (AQ... または AIza...)" class="w-full px-3 py-2 rounded border border-slate-300 dark:border-slate-600 text-xs dark:bg-slate-900 font-mono text-slate-800 dark:text-slate-100 focus:outline-none focus:border-red-500">
-            <div class="flex justify-end gap-2">
-                <button onclick="closeModal('apiKeyModal')" class="px-3 py-1 text-xs text-slate-500 hover:text-slate-700">キャンセル</button>
-                <button onclick="saveApiKeyFromModal()" class="px-3 py-1 bg-red-600 hover:bg-red-700 text-white rounded text-xs font-bold">保存して再開</button>
-            </div>
-        </div>
-    </div>
-
-    <script>
-        const DB_NAME = 'SuaraTeksIDProDB';
-        const DB_VERSION = 1;
-        const STORE_NAME = 'sessions';
-
-        const AUDIO_DB_NAME = 'SuaraTeksAudioCacheDB';
-        const AUDIO_DB_VERSION = 1;
-        const AUDIO_CACHE_STORE = 'liveAudioCache';
-
-        const INDO_STOP_WORDS = new Set([
-            'a','di','ke','dan','yang','ini','itu','ada','dari','pada','atau','untuk','agar','bisa','sudah',
-            'saya','anda','mereka','kita','kami','dia','ia','ya','tidak','bukan','pula','lagi','juga','saja',
-            'dengan','oleh','maka','kalau','sebab','karena','bahwa','saat','ketika','ada','adalah'
-        ]);
-
-        function openIndexedDB() {
-            return new Promise((resolve, reject) => {
-                var request = indexedDB.open(DB_NAME, DB_VERSION);
-                request.onerror = () => reject(request.error);
-                request.onsuccess = () => resolve(request.result);
-                request.onupgradeneeded = (event) => {
-                    var db = event.target.result;
-                    if (!db.objectStoreNames.contains(STORE_NAME)) {
-                        db.createObjectStore(STORE_NAME, { keyPath: 'id' });
-                    }
+        // ---------- Gemini Multimodal Live API + Web Audio API Streaming TTS Engine ----------
+        class GeminiLiveStreamingTTS {
+            constructor() {
+                this.ws = null;
+                this.isSetupComplete = false;
+                this.setupPromise = null;
+                this.idleTimer = null;
+                this.IDLE_TIMEOUT_MS = 60000; // Keep WebSocket warm for 60s for 0ms handshake on subsequent clicks
+
+                this.audioCtx = null;
+                this.memoryBufferCache = new Map(); // L1 Cache: cacheKey -> AudioBuffer
+
+                this.activeSources = [];
+                this.nextPlayTime = 0;
+                this.currentRequestId = 0;
+                this.currentStreamState = null;
+
+                this.activeUi = {
+                    type: null,      // 'block' | 'word'
+                    blockId: null,
+                    wordEl: null
                 };
-            });
-        }
+            }
 
-        function openAudioCacheDB() {
-            return new Promise((resolve, reject) => {
-                var request = indexedDB.open(AUDIO_DB_NAME, AUDIO_DB_VERSION);
-                request.onerror = () => reject(request.error);
-                request.onsuccess = () => resolve(request.result);
-                request.onupgradeneeded = (event) => {
-                    var db = event.target.result;
-                    if (!db.objectStoreNames.contains(AUDIO_CACHE_STORE)) {
-                        db.createObjectStore(AUDIO_CACHE_STORE, { keyPath: 'cacheKey' });
-                    }
-                };
-            });
-        }
-
-        // ---------- IndexedDB 永続WAVキャッシュ 操作ヘルパー（独立DB） ----------
-        async function dbGetAudioCache(cacheKey) {
-            try {
-                var db = await openAudioCacheDB();
-                if (!db.objectStoreNames.contains(AUDIO_CACHE_STORE)) {
-                    return null;
+            ensureAudioContext() {
+                if (!this.audioCtx) {
+                    var AudioCtxClass = window.AudioContext || window.webkitAudioContext;
+                    this.audioCtx = new AudioCtxClass({ sampleRate: 24000 });
                 }
-                return new Promise((resolve) => {
+                if (this.audioCtx.state === 'suspended') {
+                    this.audioCtx.resume();
+                }
+                return this.audioCtx;
+            }
+
+            updateWsBadge(status) {
+                var dot = document.getElementById('liveWsDot');
+                var label = document.getElementById('liveWsLabel');
+                if (!dot || !label) return;
+
+                if (status === 'connected') {
+                    dot.className = 'w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse';
+                    label.textContent = 'Live Ready';
+                } else if (status === 'connecting') {
+                    dot.className = 'w-1.5 h-1.5 rounded-full bg-amber-500 animate-ping';
+                    label.textContent = 'Connecting...';
+                } else {
+                    dot.className = 'w-1.5 h-1.5 rounded-full bg-slate-400';
+                    label.textContent = 'Live Standby';
+                }
+            }
+
+            resetIdleTimer() {
+                if (this.idleTimer) clearTimeout(this.idleTimer);
+                this.idleTimer = setTimeout(() => {
+                    this.closeWebSocket();
+                }, this.IDLE_TIMEOUT_MS);
+            }
+
+            closeWebSocket() {
+                if (this.idleTimer) clearTimeout(this.idleTimer);
+                if (this.ws) {
+                    try { this.ws.close(); } catch (e) {}
+                    this.ws = null;
+                }
+                this.isSetupComplete = false;
+                this.setupPromise = null;
+                this.updateWsBadge('disconnected');
+            }
+
+            stopPlayback() {
+                this.currentRequestId++;
+                this.currentStreamState = null;
+
+                // Stop all scheduled Web Audio buffer sources immediately
+                this.activeSources.forEach(src => {
+                    try { src.stop(); src.disconnect(); } catch (e) {}
+                });
+                this.activeSources = [];
+                this.nextPlayTime = 0;
+
+                // Reset UI states
+                if (this.activeUi.type === 'block' && this.activeUi.blockId) {
+                    updateBlockToggleUI(this.activeUi.blockId, 'stopped');
+                }
+                if (this.activeUi.wordEl) {
+                    this.activeUi.wordEl.classList.remove('word-loading', 'word-playing');
+                }
+                this.activeUi = { type: null, blockId: null, wordEl: null };
+            }
+
+            normalizeCacheKey(text, isWord) {
+                var clean = String(text || '').trim();
+                if (isWord) {
+                    clean = clean.replace(/^[.,!?;:"'()\[\]{}«»„“]+|[.,!?;:"'()\[\]{}«»„“]+$/g, '');
+                }
+                return (isWord ? 'w:' : 's:') + clean.toLowerCase();
+            }
+
+            cleanTextForSpeech(text, isWord) {
+                var clean = String(text || '').trim();
+                if (isWord) {
+                    clean = clean.replace(/^[.,!?;:"'()\[\]{}«»„“]+|[.,!?;:"'()\[\]{}«»„“]+$/g, '');
+                }
+                return clean;
+            }
+
+            async connectLiveSession(apiKey) {
+                if (this.ws && this.ws.readyState === WebSocket.OPEN && this.isSetupComplete) {
+                    this.resetIdleTimer();
+                    return;
+                }
+
+                if (this.setupPromise) {
+                    return this.setupPromise;
+                }
+
+                this.updateWsBadge('connecting');
+
+                this.setupPromise = new Promise((resolve, reject) => {
+                    // Gemini Multimodal Live API WebSocket Endpoint
+                    var wsUrl = 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=' + encodeURIComponent(apiKey);
+                    var ws;
                     try {
-                        var tx = db.transaction(AUDIO_CACHE_STORE, 'readonly');
-                        var store = tx.objectStore(AUDIO_CACHE_STORE);
-                        var req = store.get(cacheKey);
-                        req.onsuccess = () => resolve(req.result ? req.result.wavBlob : null);
-                        req.onerror = () => resolve(null);
-                    } catch (txErr) {
-                        resolve(null);
-                    }
-                });
-            } catch (e) {
-                return null;
-            }
-        }
-
-        async function dbSaveAudioCache(cacheKey, wavBlob) {
-            try {
-                var db = await openAudioCacheDB();
-                if (!db.objectStoreNames.contains(AUDIO_CACHE_STORE)) {
-                    return false;
-                }
-                return new Promise((resolve) => {
-                    try {
-                        var tx = db.transaction(AUDIO_CACHE_STORE, 'readwrite');
-                        var store = tx.objectStore(AUDIO_CACHE_STORE);
-                        var req = store.put({
-                            cacheKey: cacheKey,
-                            wavBlob: wavBlob,
-                            timestamp: Date.now()
-                        });
-                        req.onsuccess = () => resolve(true);
-                        req.onerror = () => resolve(false);
-                    } catch (txErr) {
-                        resolve(false);
-                    }
-                });
-            } catch (e) {
-                return false;
-            }
-        }
-        // -------------------------------------------------------------
-
-        async function dbSaveSession(sessionObj) {
-            try {
-                var db = await openIndexedDB();
-                return new Promise((resolve, reject) => {
-                    var transaction = db.transaction(STORE_NAME, 'readwrite');
-                    var store = transaction.objectStore(STORE_NAME);
-                    var request = store.put(sessionObj);
-                    request.onsuccess = () => resolve(true);
-                    request.onerror = () => reject(request.error);
-                });
-            } catch (e) {
-                saveToLocalStorageFallback(sessionObj);
-            }
-        }
-
-        async function dbGetAllSessions() {
-            try {
-                var db = await openIndexedDB();
-                return new Promise((resolve, reject) => {
-                    var transaction = db.transaction(STORE_NAME, 'readonly');
-                    var store = transaction.objectStore(STORE_NAME);
-                    var request = store.getAll();
-                    request.onsuccess = () => {
-                        var res = request.result || [];
-                        res.sort((a, b) => b.timestamp - a.timestamp);
-                        resolve(res);
-                    };
-                    request.onerror = () => reject(request.error);
-                });
-            } catch (e) {
-                var local = localStorage.getItem('suarateks_history');
-                return local ? JSON.parse(local) : [];
-            }
-        }
-
-        async function dbGetSession(id) {
-            try {
-                var db = await openIndexedDB();
-                return new Promise((resolve, reject) => {
-                    var transaction = db.transaction(STORE_NAME, 'readonly');
-                    var store = transaction.objectStore(STORE_NAME);
-                    var request = store.get(id);
-                    request.onsuccess = () => resolve(request.result);
-                    request.onerror = () => reject(request.error);
-                });
-            } catch (e) {
-                var local = localStorage.getItem('suarateks_history');
-                var list = local ? JSON.parse(local) : [];
-                return list.find(item => item.id === id) || null;
-            }
-        }
-
-        async function dbDeleteSession(id) {
-            try {
-                var db = await openIndexedDB();
-                return new Promise((resolve, reject) => {
-                    var transaction = db.transaction(STORE_NAME, 'readwrite');
-                    var store = transaction.objectStore(STORE_NAME);
-                    var request = store.delete(id);
-                    request.onsuccess = () => resolve(true);
-                    request.onerror = () => reject(request.error);
-                });
-            } catch (e) {}
-        }
-
-        async function dbClearAll() {
-            try {
-                var db = await openIndexedDB();
-                return new Promise((resolve, reject) => {
-                    var transaction = db.transaction(STORE_NAME, 'readwrite');
-                    var store = transaction.objectStore(STORE_NAME);
-                    var request = store.clear();
-                    request.onsuccess = () => resolve(true);
-                    request.onerror = () => reject(request.error);
-                });
-            } catch (e) {
-                localStorage.removeItem('suarateks_history');
-            }
-        }
-
-        function saveToLocalStorageFallback(sessionObj) {
-            try {
-                var history = JSON.parse(localStorage.getItem('suarateks_history') || '[]');
-                history = history.filter(h => h.id !== sessionObj.id);
-                history.unshift(sessionObj);
-                if (history.length > 20) history = history.slice(0, 20);
-                localStorage.setItem('suarateks_history', JSON.stringify(history));
-            } catch (err) {}
-        }
-
-        window.addEventListener('online', updateOnlineStatus);
-        window.addEventListener('offline', updateOnlineStatus);
-        function updateOnlineStatus() {
-            var badge = document.getElementById('offlineBadge');
-            if (!badge) return;
-            if (!navigator.onLine) {
-                badge.classList.remove('hidden');
-                showToast('ネットワークがオフラインです', 'info');
-            } else {
-                badge.classList.add('hidden');
-            }
-        }
-
-        async function splitAudioFileIntoWavChunks(file, maxDurationSeconds = 180) {
-            try {
-                var arrayBuffer = await file.arrayBuffer();
-                var audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-                var audioBuffer = await audioCtx.decodeAudioData(arrayBuffer);
-                await audioCtx.close();
-
-                var targetSampleRate = 16000;
-                var totalDuration = audioBuffer.duration;
-
-                if (totalDuration <= maxDurationSeconds) {
-                    var singleWav = await resampleAndExportWav(audioBuffer, 0, audioBuffer.length, targetSampleRate);
-                    return [{ chunkIndex: 0, blob: singleWav, duration: totalDuration }];
-                }
-
-                var origSampleRate = audioBuffer.sampleRate;
-                var samplesPerChunk = maxDurationSeconds * origSampleRate;
-                var totalChunks = Math.ceil(audioBuffer.length / samplesPerChunk);
-                var chunks = [];
-
-                for (var i = 0; i < totalChunks; i++) {
-                    var startSample = Math.floor(i * samplesPerChunk);
-                    var endSample = Math.min(audioBuffer.length, Math.floor(startSample + samplesPerChunk));
-                    var chunkWavBlob = await resampleAndExportWav(audioBuffer, startSample, endSample, targetSampleRate);
-                    
-                    chunks.push({
-                        chunkIndex: i,
-                        blob: chunkWavBlob,
-                        duration: (endSample - startSample) / origSampleRate
-                    });
-                }
-                return chunks;
-            } catch (e) {
-                return [{ chunkIndex: 0, blob: file, duration: 0 }];
-            }
-        }
-
-        async function resampleAndExportWav(audioBuffer, startSample, endSample, targetSampleRate) {
-            var frameCount = endSample - startSample;
-            var duration = frameCount / audioBuffer.sampleRate;
-            var targetLength = Math.ceil(duration * targetSampleRate);
-
-            var offlineCtx = new OfflineAudioContext(1, targetLength, targetSampleRate);
-            var src = offlineCtx.createBufferSource();
-
-            var tempBuffer = offlineCtx.createBuffer(audioBuffer.numberOfChannels, frameCount, audioBuffer.sampleRate);
-            for (var c = 0; c < audioBuffer.numberOfChannels; c++) {
-                tempBuffer.copyToChannel(audioBuffer.getChannelData(c).subarray(startSample, endSample), c);
-            }
-
-            src.buffer = tempBuffer;
-            src.connect(offlineCtx.destination);
-            src.start(0);
-
-            var renderedBuffer = await offlineCtx.startRendering();
-            return monoAudioBufferToWavBlob(renderedBuffer);
-        }
-
-        function monoAudioBufferToWavBlob(buffer) {
-            var length = buffer.length * 2 + 44;
-            var out = new DataView(new ArrayBuffer(length));
-            var sampleRate = buffer.sampleRate;
-            var channelData = buffer.getChannelData(0);
-            var pos = 0;
-
-            function writeString(str) {
-                for (var i = 0; i < str.length; i++) {
-                    out.setUint8(pos++, str.charCodeAt(i));
-                }
-            }
-
-            writeString('RIFF');
-            out.setUint32(pos, length - 8, true); pos += 4;
-            writeString('WAVE');
-            writeString('fmt ');
-            out.setUint32(pos, 16, true); pos += 4;
-            out.setUint16(pos, 1, true); pos += 2;
-            out.setUint16(pos, 1, true); pos += 2;
-            out.setUint32(pos, sampleRate, true); pos += 4;
-            out.setUint32(pos, sampleRate * 2, true); pos += 4;
-            out.setUint16(pos, 2, true); pos += 2;
-            out.setUint16(pos, 16, true); pos += 2;
-            writeString('data');
-            out.setUint32(pos, length - pos - 4, true); pos += 4;
-
-            for (var i = 0; i < channelData.length; i++) {
-                var sample = Math.max(-1, Math.min(1, channelData[i]));
-                sample = (0.5 + sample < 0 ? sample * 32768 : sample * 32767) | 0;
-                out.setInt16(pos, sample, true);
-                pos += 2;
-            }
-
-            return new Blob([out.buffer], { type: 'audio/wav' });
-        }
-
-        window.fileQueue = [];
-        window.isQueueProcessing = false;
-        window.currentLoadedSessionId = null;
-        window.currentLoadedFileName = '';
-        window.transcriptBlocks = [];
-        window.vocabList = [];
-        window.activeMobileTab = 'setup';
-        window.activeStudioSubView = 'transcript';
-        window.activeVocabMode = 'card';
-        window.activeVocabPosFilter = 'all';
-        window.activeVocabSearchQuery = '';
-        window.currentCardIndex = 0;
-        window.isCardFlipped = false;
-        window.isShuffled = false;
-        window.shuffledVocabList = [];
-        window.selectedHistoryIds = [];
-        window.speechRate = 0.85;
-
-        window.ttsSentenceCache = new Map();
-        window.ttsWordCache = new Map();
-
-        window.activeSpeechState = {
-            blockId: null,
-            audioEl: null,
-            ws: null,
-            audioCtx: null,
-            activeSources: [],
-            isPlaying: false,
-            warmWs: null,
-            warmWsReady: false,
-            warmWsPromise: null
-        };
-
-        var sleep = function(ms) { return new Promise(function(resolve) { setTimeout(resolve, ms); }); };
-
-        window.apiRateTracker = {
-            requestTimestamps: [],
-            maxRequestsPerMinute: 12,
-            async guardRateLimit() {
-                var now = Date.now();
-                this.requestTimestamps = this.requestTimestamps.filter(function(ts) {
-                    return now - ts < 60000;
-                });
-
-                if (this.requestTimestamps.length >= this.maxRequestsPerMinute) {
-                    var oldestInWindow = this.requestTimestamps[0];
-                    var waitTime = 60000 - (now - oldestInWindow) + 500;
-                    if (waitTime > 0) {
-                        showToast('API制限回避のため ' + Math.ceil(waitTime / 1000) + ' 秒自動待機中...', 'info');
-                        await sleep(waitTime);
-                    }
-                }
-                this.requestTimestamps.push(Date.now());
-            }
-        };
-
-        function estimateChunkTokens(chunkBlocks) {
-            var totalIndoChars = 0;
-            var totalJapChars = 0;
-            chunkBlocks.forEach(function(b) {
-                totalIndoChars += (b.indonesian || '').length;
-                totalJapChars += (b.japanese || '').length;
-            });
-
-            var inputTokensEst = Math.ceil(totalIndoChars / 3.5) + Math.ceil(totalJapChars / 1.5) + 600;
-            var outputTokensEst = chunkBlocks.length * 200;
-
-            return {
-                inputTokens: inputTokensEst,
-                outputTokens: outputTokensEst,
-                isSafe: outputTokensEst < 6500
-            };
-        }
-
-        function translateErrorMessage(rawMessage) {
-            var str = String(rawMessage || '').toLowerCase();
-            if (str.includes('prepayment credits are depleted') || str.includes('billing#prepay')) {
-                return 'API前払いクレジットが不足しています。Google AI Studioでチャージしてください。';
-            }
-            if (str.includes('spend cap breached') || str.includes('quota exceeded') || str.includes('resourcehasexhausted')) {
-                return 'API利用上限（Quota）に達しました。時間をおいて再実行してください。';
-            }
-            if (str.includes('invalid authentication credentials') || str.includes('api_key_invalid') || str.includes('unauthorized') || str.includes('401')) {
-                return 'API Key認証エラー（401）です。有効なGoogle AI Studioキーを設定してください。';
-            }
-            if (str.includes('network') || str.includes('failed to fetch')) {
-                return 'ネットワーク接続が不安定です。通信状況をご確認ください。';
-            }
-            return rawMessage;
-        }
-
-        function formatOutputFileName(baseName) {
-            var clean = String(baseName || '解析データ').trim().replace(/\.[^/.]+$/, "");
-            clean = clean.replace(/^®\s*/, '');
-            return clean || '解析データ';
-        }
-
-        function setSpeechRate(val) {
-            var num = parseFloat(val);
-            if (isNaN(num)) num = 0.85;
-            window.speechRate = Math.max(0.6, Math.min(1.3, num));
-            var display = document.getElementById('speechRateDisplay');
-            if (display) display.textContent = window.speechRate.toFixed(2) + 'x';
-            var slider = document.getElementById('speechRateSlider');
-            if (slider) slider.value = window.speechRate;
-            if (window.activeSpeechState.audioEl) {
-                window.activeSpeechState.audioEl.playbackRate = window.speechRate;
-            }
-        }
-
-        // =========================================================================
-        // Gemini Multimodal Live API 音声エンジン（高速常時接続プール＋先読み対応）
-        // =========================================================================
-
-        function stopAllSpeech() {
-            var prevBlockId = window.activeSpeechState.blockId;
-
-            if (window.activeSpeechState.ws) {
-                try { window.activeSpeechState.ws.close(); } catch (e) {}
-                window.activeSpeechState.ws = null;
-            }
-
-            if (window.activeSpeechState.activeSources && window.activeSpeechState.activeSources.length > 0) {
-                window.activeSpeechState.activeSources.forEach(function(src) {
-                    try { src.stop(); } catch (e) {}
-                });
-                window.activeSpeechState.activeSources = [];
-            }
-
-            if (window.activeSpeechState.audioEl) {
-                try {
-                    window.activeSpeechState.audioEl.pause();
-                    window.activeSpeechState.audioEl.currentTime = 0;
-                } catch (e) {}
-                window.activeSpeechState.audioEl = null;
-            }
-
-            if ('speechSynthesis' in window) {
-                window.speechSynthesis.cancel();
-            }
-
-            if (prevBlockId) {
-                updateBlockToggleUI(prevBlockId, 'stopped');
-            }
-
-            window.activeSpeechState.blockId = null;
-            window.activeSpeechState.isPlaying = false;
-        }
-
-        function ensureLiveAudioContext() {
-            if (!window.activeSpeechState.audioCtx || window.activeSpeechState.audioCtx.state === 'closed') {
-                var AudioCtx = window.AudioContext || window.webkitAudioContext;
-                window.activeSpeechState.audioCtx = new AudioCtx();
-            }
-            if (window.activeSpeechState.audioCtx.state === 'suspended') {
-                window.activeSpeechState.audioCtx.resume();
-            }
-            return window.activeSpeechState.audioCtx;
-        }
-
-        // 事前にWebSocket接続とsetupCompleteを完了させておく（クリック時のハンドシェイク遅延をゼロにする）
-        function prewarmLiveConnection() {
-            var apiKey = getApiKey();
-            if (!apiKey) return Promise.resolve(null);
-
-            if (window.activeSpeechState.warmWs && window.activeSpeechState.warmWs.readyState === WebSocket.OPEN && window.activeSpeechState.warmWsReady) {
-                return Promise.resolve(window.activeSpeechState.warmWs);
-            }
-            if (window.activeSpeechState.warmWsPromise) {
-                return window.activeSpeechState.warmWsPromise;
-            }
-
-            window.activeSpeechState.warmWsPromise = new Promise(function(resolve) {
-                var wsUrl = 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent?key=' + encodeURIComponent(apiKey);
-                var ws = new WebSocket(wsUrl);
-                window.activeSpeechState.warmWs = ws;
-                window.activeSpeechState.warmWsReady = false;
-
-                ws.onopen = function() {
-                    var setupMsg = {
-                        setup: {
-                            model: "models/gemini-2.0-flash-exp",
-                            generationConfig: {
-                                responseModalities: ["AUDIO"],
-                                speechConfig: {
-                                    voiceConfig: {
-                                        prebuiltVoiceConfig: { voiceName: "Puck" }
-                                    }
-                                }
-                            },
-                            systemInstruction: {
-                                parts: [{
-                                    text: "Read aloud ONLY the exact Indonesian text provided. Do NOT translate or add words."
-                                }]
-                            }
-                        }
-                    };
-                    ws.send(JSON.stringify(setupMsg));
-                };
-
-                ws.onmessage = async function(ev) {
-                    try {
-                        var raw = ev.data instanceof Blob ? await ev.data.text() : ev.data;
-                        var msg = JSON.parse(raw);
-                        if (msg.setupComplete) {
-                            window.activeSpeechState.warmWsReady = true;
-                            window.activeSpeechState.warmWsPromise = null;
-                            resolve(ws);
-                        }
-                    } catch (e) {}
-                };
-
-                ws.onerror = function() {
-                    window.activeSpeechState.warmWs = null;
-                    window.activeSpeechState.warmWsReady = false;
-                    window.activeSpeechState.warmWsPromise = null;
-                    resolve(null);
-                };
-
-                ws.onclose = function() {
-                    if (!window.activeSpeechState.warmWsReady) {
-                        window.activeSpeechState.warmWs = null;
-                        window.activeSpeechState.warmWsPromise = null;
-                        resolve(null);
-                    }
-                };
-            });
-
-            return window.activeSpeechState.warmWsPromise;
-        }
-
-        function playCachedWavBlob(wavBlob, blockId) {
-            var audioUrl = URL.createObjectURL(wavBlob);
-            var audio = new Audio(audioUrl);
-            audio.playbackRate = window.speechRate || 0.85;
-
-            window.activeSpeechState.blockId = blockId || null;
-            window.activeSpeechState.audioEl = audio;
-            window.activeSpeechState.isPlaying = true;
-
-            if (blockId) {
-                updateBlockToggleUI(blockId, 'playing');
-            }
-
-            audio.onended = function() {
-                URL.revokeObjectURL(audioUrl);
-                if (blockId) updateBlockToggleUI(blockId, 'stopped');
-                window.activeSpeechState.blockId = null;
-                window.activeSpeechState.audioEl = null;
-                window.activeSpeechState.isPlaying = false;
-            };
-
-            audio.onerror = function() {
-                URL.revokeObjectURL(audioUrl);
-                if (blockId) updateBlockToggleUI(blockId, 'stopped');
-                window.activeSpeechState.blockId = null;
-                window.activeSpeechState.audioEl = null;
-                window.activeSpeechState.isPlaying = false;
-            };
-
-            return audio.play();
-        }
-
-        async function streamGeminiLiveSpeech(textToSpeak, blockId, isWordMode) {
-            var cleanText = String(textToSpeak || '').trim();
-            if (!cleanText) return;
-
-            var apiKey = getApiKey();
-            if (!apiKey) {
-                openModal('apiKeyModal');
-                showToast('Gemini API Keyを設定してください', 'error');
-                return;
-            }
-
-            var cacheKey = (isWordMode ? 'word:' : 'sent:') + cleanText.toLowerCase();
-            var memMap = isWordMode ? window.ttsWordCache : window.ttsSentenceCache;
-
-            // 1. メモリキャッシュ（即時再生）
-            if (memMap.has(cacheKey)) {
-                await playCachedWavBlob(memMap.get(cacheKey), blockId);
-                return;
-            }
-
-            // 2. IndexedDB永続キャッシュ（即時再生）
-            var dbCachedBlob = await dbGetAudioCache(cacheKey);
-            if (dbCachedBlob) {
-                memMap.set(cacheKey, dbCachedBlob);
-                await playCachedWavBlob(dbCachedBlob, blockId);
-                return;
-            }
-
-            // 3. 常時接続プールから接続済みのWebSocketを即時取得（単発集中リクエスト）
-            if (blockId) updateBlockToggleUI(blockId, 'loading');
-            var audioCtx = ensureLiveAudioContext();
-            var sampleRate = 24000;
-            var nextStartTime = audioCtx.currentTime + 0.02;
-            var pcmChunks = [];
-            var hasStartedPlaying = false;
-            var playbackRate = window.speechRate || 0.85;
-
-            var ws = await prewarmLiveConnection();
-            window.activeSpeechState.warmWs = null;
-            window.activeSpeechState.warmWsReady = false;
-            window.activeSpeechState.warmWsPromise = null;
-
-            if (!ws || ws.readyState !== WebSocket.OPEN) {
-                var wsUrl = 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent?key=' + encodeURIComponent(apiKey);
-                ws = new WebSocket(wsUrl);
-            }
-
-            window.activeSpeechState.blockId = blockId || null;
-            window.activeSpeechState.ws = ws;
-            window.activeSpeechState.activeSources = [];
-            window.activeSpeechState.isPlaying = true;
-
-            function sendTextNow() {
-                ws.send(JSON.stringify({
-                    clientContent: {
-                        turns: [{ role: "user", parts: [{ text: cleanText }] }],
-                        turnComplete: true
-                    }
-                }));
-            }
-
-            ws.onmessage = async function(event) {
-                try {
-                    var rawData = event.data instanceof Blob ? await event.data.text() : event.data;
-                    var msg = JSON.parse(rawData);
-
-                    if (msg.setupComplete) {
-                        sendTextNow();
+                        ws = new WebSocket(wsUrl);
+                    } catch (e) {
+                        this.setupPromise = null;
+                        this.updateWsBadge('disconnected');
+                        reject(e);
                         return;
                     }
 
-                    if (msg.serverContent && msg.serverContent.modelTurn && Array.isArray(msg.serverContent.modelTurn.parts)) {
-                        for (var i = 0; i < msg.serverContent.modelTurn.parts.length; i++) {
-                            var part = msg.serverContent.modelTurn.parts[i];
-                            if (part.inlineData && part.inlineData.data) {
-                                var rateMatch = (part.inlineData.mimeType || '').match(/rate=(\d+)/);
-                                if (rateMatch) sampleRate = parseInt(rateMatch[1], 10);
+                    this.ws = ws;
+                    var timeoutId = setTimeout(() => {
+                        if (!this.isSetupComplete) {
+                            this.closeWebSocket();
+                            reject(new Error('Live API接続がタイムアウトしました'));
+                        }
+                    }, 10000);
 
-                                var pcm16 = new Int16Array(base64ToArrayBuffer(part.inlineData.data));
-                                if (pcm16.length === 0) continue;
-                                pcmChunks.push(pcm16);
-
-                                var float32 = new Float32Array(pcm16.length);
-                                for (var s = 0; s < pcm16.length; s++) {
-                                    float32[s] = pcm16[s] / 32768.0;
-                                }
-
-                                var audioBuffer = audioCtx.createBuffer(1, float32.length, sampleRate);
-                                audioBuffer.copyToChannel(float32, 0);
-
-                                var source = audioCtx.createBufferSource();
-                                source.buffer = audioBuffer;
-                                source.playbackRate.value = playbackRate;
-                                source.connect(audioCtx.destination);
-
-                                var now = audioCtx.currentTime;
-                                if (nextStartTime < now) nextStartTime = now + 0.01;
-
-                                source.start(nextStartTime);
-                                window.activeSpeechState.activeSources.push(source);
-                                nextStartTime += (audioBuffer.duration / playbackRate);
-
-                                if (!hasStartedPlaying) {
-                                    hasStartedPlaying = true;
-                                    if (blockId) {
-                                        updateBlockToggleUI(blockId, 'playing');
+                    ws.onopen = () => {
+                        // Configure pure Text-to-Speech session with Puck voice
+                        var setupMsg = {
+                            setup: {
+                                model: "models/gemini-2.0-flash-exp",
+                                generationConfig: {
+                                    responseModalities: ["AUDIO"],
+                                    speechConfig: {
+                                        voiceConfig: {
+                                            prebuiltVoiceConfig: {
+                                                voiceName: "Puck"
+                                            }
+                                        }
                                     }
+                                },
+                                systemInstruction: {
+                                    parts: [{
+                                        text: "You are a pure Text-to-Speech engine for Indonesian language learning. Read the exact Indonesian text provided by the user aloud clearly and naturally. Do NOT reply, do NOT translate, do NOT explain, and do NOT add any extra words."
+                                    }]
                                 }
                             }
-                        }
-                    }
+                        };
+                        ws.send(JSON.stringify(setupMsg));
+                    };
 
-                    if (msg.serverContent && msg.serverContent.turnComplete) {
-                        try { ws.close(); } catch (e) {}
-                        window.activeSpeechState.ws = null;
-
-                        if (pcmChunks.length > 0) {
-                            var totalSamples = pcmChunks.reduce(function(acc, arr) { return acc + arr.length; }, 0);
-                            var mergedPcm = new Int16Array(totalSamples);
-                            var offset = 0;
-                            pcmChunks.forEach(function(arr) { mergedPcm.set(arr, offset); offset += arr.length; });
-
-                            var wavBlob = pcmToWav(mergedPcm, sampleRate);
-                            memMap.set(cacheKey, wavBlob);
-                            await dbSaveAudioCache(cacheKey, wavBlob);
-                        }
-
-                        var remainingMs = Math.max(0, (nextStartTime - audioCtx.currentTime) * 1000) + 50;
-                        setTimeout(function() {
-                            if (window.activeSpeechState.blockId === blockId) {
-                                if (blockId) updateBlockToggleUI(blockId, 'stopped');
-                                window.activeSpeechState.blockId = null;
-                                window.activeSpeechState.isPlaying = false;
+                    ws.onmessage = async (event) => {
+                        try {
+                            var rawData = event.data;
+                            if (rawData instanceof Blob) {
+                                rawData = await rawData.text();
                             }
-                            prewarmLiveConnection();
-                        }, remainingMs);
-                    }
-                } catch (parseErr) {}
-            };
+                            var msg = JSON.parse(rawData);
 
-            ws.onerror = function() {
-                if (blockId) updateBlockToggleUI(blockId, 'stopped');
-                window.activeSpeechState.ws = null;
-                window.activeSpeechState.blockId = null;
-                window.activeSpeechState.isPlaying = false;
-                showToast('Live音声接続エラーが発生しました', 'error');
-            };
+                            if (msg.setupComplete) {
+                                clearTimeout(timeoutId);
+                                this.isSetupComplete = true;
+                                this.setupPromise = null;
+                                this.updateWsBadge('connected');
+                                this.resetIdleTimer();
+                                resolve();
+                                return;
+                            }
 
-            ws.onclose = function(ev) {
-                if (!hasStartedPlaying) {
-                    if (blockId) updateBlockToggleUI(blockId, 'stopped');
-                    window.activeSpeechState.ws = null;
-                    window.activeSpeechState.blockId = null;
-                    window.activeSpeechState.isPlaying = false;
-                    if (ev && (ev.code === 1008 || ev.code === 4001 || ev.code === 4003)) {
-                        openModal('apiKeyModal', true);
-                        showToast('API Key認証エラーです。有効なキーを設定してください。', 'error');
+                            if (msg.serverContent) {
+                                this.handleServerContent(msg.serverContent);
+                            }
+                        } catch (parseErr) {
+                            console.warn('[LiveTTS] Message parse error:', parseErr);
+                        }
+                    };
+
+                    ws.onerror = (err) => {
+                        clearTimeout(timeoutId);
+                        this.closeWebSocket();
+                        reject(new Error('Live API WebSocket接続エラーが発生しました'));
+                    };
+
+                    ws.onclose = (ev) => {
+                        clearTimeout(timeoutId);
+                        var wasComplete = this.isSetupComplete;
+                        this.ws = null;
+                        this.isSetupComplete = false;
+                        this.setupPromise = null;
+                        this.updateWsBadge('disconnected');
+                        if (!wasComplete) {
+                            reject(new Error('Live API接続が切断されました (Code: ' + ev.code + ')'));
+                        }
+                    };
+                });
+
+                return this.setupPromise;
+            }
+
+            handleServerContent(serverContent) {
+                var state = this.currentStreamState;
+                if (!state || state.requestId !== this.currentRequestId) return;
+
+                this.resetIdleTimer();
+
+                // Extract inline PCM audio chunks (24kHz, 16-bit signed LE, Mono)
+                if (serverContent.modelTurn && Array.isArray(serverContent.modelTurn.parts)) {
+                    for (var i = 0; i < serverContent.modelTurn.parts.length; i++) {
+                        var part = serverContent.modelTurn.parts[i];
+                        if (part.inlineData && part.inlineData.data) {
+                            this.enqueuePcmChunk(part.inlineData.data, state);
+                        }
                     }
                 }
-            };
 
-            if (ws.readyState === WebSocket.OPEN) {
-                sendTextNow();
-            } else {
-                ws.onopen = function() {
-                    ws.send(JSON.stringify({
-                        setup: {
-                            model: "models/gemini-2.0-flash-exp",
-                            generationConfig: {
-                                responseModalities: ["AUDIO"],
-                                speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: "Puck" } } }
-                            },
-                            systemInstruction: { parts: [{ text: "Read aloud ONLY the exact Indonesian text provided." }] }
-                        }
-                    }));
+                // When model finishes speaking, assemble full WAV and persist in IndexedDB
+                if (serverContent.turnComplete) {
+                    state.isTurnComplete = true;
+                    this.finalizeAndCacheStream(state);
+                }
+            }
+
+            enqueuePcmChunk(base64Data, state) {
+                if (state.requestId !== this.currentRequestId) return;
+
+                var ctx = this.ensureAudioContext();
+                var pcmBuffer = base64ToArrayBuffer(base64Data);
+                var pcm16 = new Int16Array(pcmBuffer);
+                if (pcm16.length === 0) return;
+
+                // Store raw Int16 chunk for WAV creation & L1 caching
+                state.pcmChunks.push(pcm16);
+
+                // First audio chunk arrived -> Switch UI from loading to playing immediately!
+                if (!state.hasStartedPlaying) {
+                    state.hasStartedPlaying = true;
+                    if (this.activeUi.type === 'block' && this.activeUi.blockId) {
+                        updateBlockToggleUI(this.activeUi.blockId, 'playing');
+                    }
+                    if (this.activeUi.wordEl) {
+                        this.activeUi.wordEl.classList.remove('word-loading');
+                        this.activeUi.wordEl.classList.add('word-playing');
+                    }
+                }
+
+                // Convert Int16 PCM to Float32 AudioBuffer
+                var sampleRate = 24000;
+                var audioBuffer = ctx.createBuffer(1, pcm16.length, sampleRate);
+                var channelData = audioBuffer.getChannelData(0);
+                for (var i = 0; i < pcm16.length; i++) {
+                    channelData[i] = pcm16[i] / 32768.0;
+                }
+
+                var source = ctx.createBufferSource();
+                source.buffer = audioBuffer;
+                var rate = window.speechRate || 0.85;
+                source.playbackRate.value = rate;
+                source.connect(ctx.destination);
+
+                // Seamless gapless scheduling
+                var now = ctx.currentTime;
+                if (this.nextPlayTime < now) {
+                    this.nextPlayTime = now + 0.01;
+                }
+                source.start(this.nextPlayTime);
+
+                // Adjust duration by playbackRate for exact next start time
+                var effectiveDuration = audioBuffer.duration / rate;
+                this.nextPlayTime += effectiveDuration;
+
+                this.activeSources.push(source);
+
+                source.onended = () => {
+                    var idx = this.activeSources.indexOf(source);
+                    if (idx > -1) this.activeSources.splice(idx, 1);
+
+                    // If all scheduled chunks finished and turn is complete, reset UI
+                    if (state.requestId === this.currentRequestId && state.isTurnComplete && this.activeSources.length === 0) {
+                        this.stopPlayback();
+                    }
                 };
             }
+
+            async finalizeAndCacheStream(state) {
+                if (!state.pcmChunks || state.pcmChunks.length === 0) {
+                    if (this.activeSources.length === 0) this.stopPlayback();
+                    return;
+                }
+
+                // Merge all Int16 chunks
+                var totalSamples = 0;
+                state.pcmChunks.forEach(c => totalSamples += c.length);
+                var mergedPcm16 = new Int16Array(totalSamples);
+                var offset = 0;
+                state.pcmChunks.forEach(c => {
+                    mergedPcm16.set(c, offset);
+                    offset += c.length;
+                });
+
+                // 1. Build full AudioBuffer for L1 Memory Cache (0ms replay)
+                var ctx = this.ensureAudioContext();
+                var fullBuffer = ctx.createBuffer(1, mergedPcm16.length, 24000);
+                var channelData = fullBuffer.getChannelData(0);
+                for (var i = 0; i < mergedPcm16.length; i++) {
+                    channelData[i] = mergedPcm16[i] / 32768.0;
+                }
+                this.memoryBufferCache.set(state.cacheKey, fullBuffer);
+
+                // 2. Build WAV Blob and save to L2 IndexedDB Persistent Cache
+                var wavBlob = pcmToWav(mergedPcm16, 24000);
+                await dbPutTtsCache(state.cacheKey, wavBlob, state.isWord);
+            }
+
+            playAudioBufferDirect(audioBuffer, reqId) {
+                if (reqId !== this.currentRequestId) return;
+                var ctx = this.ensureAudioContext();
+
+                if (this.activeUi.type === 'block' && this.activeUi.blockId) {
+                    updateBlockToggleUI(this.activeUi.blockId, 'playing');
+                }
+                if (this.activeUi.wordEl) {
+                    this.activeUi.wordEl.classList.remove('word-loading');
+                    this.activeUi.wordEl.classList.add('word-playing');
+                }
+
+                var source = ctx.createBufferSource();
+                source.buffer = audioBuffer;
+                source.playbackRate.value = window.speechRate || 0.85;
+                source.connect(ctx.destination);
+
+                this.activeSources = [source];
+                source.onended = () => {
+                    if (reqId === this.currentRequestId) {
+                        this.stopPlayback();
+                    }
+                };
+                source.start(0);
+            }
+
+            async speak(text, options) {
+                var isWord = Boolean(options && options.isWord);
+                var blockId = (options && options.blockId) || null;
+                var wordEl = (options && options.wordEl) || null;
+
+                var speechText = this.cleanTextForSpeech(text, isWord);
+                if (!speechText) return;
+
+                // Toggle pause/stop if clicking the currently playing block button
+                if (blockId && this.activeUi.type === 'block' && this.activeUi.blockId === blockId) {
+                    this.stopPlayback();
+                    return;
+                }
+
+                // Interrupt any ongoing audio immediately
+                this.stopPlayback();
+
+                var reqId = this.currentRequestId;
+                var cacheKey = this.normalizeCacheKey(speechText, isWord);
+
+                this.activeUi = {
+                    type: isWord ? 'word' : 'block',
+                    blockId: blockId,
+                    wordEl: wordEl
+                };
+
+                // --- LAYER 1: Memory AudioBuffer Cache (0ms latency) ---
+                if (this.memoryBufferCache.has(cacheKey)) {
+                    var cachedBuf = this.memoryBufferCache.get(cacheKey);
+                    this.playAudioBufferDirect(cachedBuf, reqId);
+                    return;
+                }
+
+                // --- LAYER 2: IndexedDB Persistent WAV Cache (~10-20ms latency) ---
+                var dbRecord = await dbGetTtsCache(cacheKey);
+                if (reqId !== this.currentRequestId) return;
+
+                if (dbRecord && dbRecord.wavBlob) {
+                    try {
+                        var ctx = this.ensureAudioContext();
+                        var arrayBuf = await dbRecord.wavBlob.arrayBuffer();
+                        var decodedBuf = await ctx.decodeAudioData(arrayBuf);
+                        if (reqId !== this.currentRequestId) return;
+
+                        this.memoryBufferCache.set(cacheKey, decodedBuf);
+                        this.playAudioBufferDirect(decodedBuf, reqId);
+                        return;
+                    } catch (decodeErr) {
+                        console.warn('[LiveTTS] Cached WAV decode failed, falling back to Live API:', decodeErr);
+                    }
+                }
+
+                // --- LAYER 3: Gemini Multimodal Live API Real-Time Streaming ---
+                var apiKey = getApiKey();
+                if (!apiKey) {
+                    this.stopPlayback();
+                    openModal('apiKeyModal');
+                    showToast('Gemini API Keyを設定してください', 'error');
+                    return;
+                }
+
+                if (blockId) updateBlockToggleUI(blockId, 'loading');
+                if (wordEl) wordEl.classList.add('word-loading');
+
+                try {
+                    this.ensureAudioContext();
+                    await this.connectLiveSession(apiKey);
+                    if (reqId !== this.currentRequestId) return;
+
+                    this.currentStreamState = {
+                        requestId: reqId,
+                        cacheKey: cacheKey,
+                        isWord: isWord,
+                        pcmChunks: [],
+                        hasStartedPlaying: false,
+                        isTurnComplete: false
+                    };
+                    this.nextPlayTime = 0;
+
+                    var clientContentMsg = {
+                        clientContent: {
+                            turns: [{
+                                role: "user",
+                                parts: [{ text: speechText }]
+                            }],
+                            turnComplete: true
+                        }
+                    };
+
+                    this.ws.send(JSON.stringify(clientContentMsg));
+                } catch (err) {
+                    console.error('[LiveTTS] Streaming error:', err);
+                    if (reqId === this.currentRequestId) {
+                        this.stopPlayback();
+                        showToast('音声ストリーミングエラー: ' + translateErrorMessage(err.message), 'error');
+                    }
+                }
+            }
+
+            updateActivePlaybackRate(newRate) {
+                this.activeSources.forEach(src => {
+                    try {
+                        src.playbackRate.value = newRate;
+                    } catch (e) {}
+                });
+            }
+        }
+
+        window.liveTtsEngine = new GeminiLiveStreamingTTS();
+
+        // ---------- Network & Audio File Utilities ----------
+        window.addEventListener('online', updateOnlineStatus);
+        window.addEventListener('offline', updateOnlineStatus);
+        function updateOnlineStatus() {
+            var badge = document.getElementById('offlineBadge');
+            if (!badge) return;
+            if (!navigator.onLine) {
+                badge.classList.remove('hidden');
+                showToast('ネットワークがオフラインです（キャッシュ済音声は再生可能）', 'info');
+            } else {
+                badge.classList.add('hidden');
+            }
+        }
+
+        async function splitAudioFileIntoWavChunks(file, maxDurationSeconds = 180) {
+            try {
+                var arrayBuffer = await file.arrayBuffer();
+                var audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+                var audioBuffer = await audioCtx.decodeAudioData(arrayBuffer);
+                await audioCtx.close();
+
+                var targetSampleRate = 16000;
+                var totalDuration = audioBuffer.duration;
+
+                if (totalDuration <= maxDurationSeconds) {
+                    var singleWav = await resampleAndExportWav(audioBuffer, 0, audioBuffer.length, targetSampleRate);
+                    return [{ chunkIndex: 0, blob: singleWav, duration: totalDuration }];
+                }
+
+                var origSampleRate = audioBuffer.sampleRate;
+                var samplesPerChunk = maxDurationSeconds * origSampleRate;
+                var totalChunks = Math.ceil(audioBuffer.length / samplesPerChunk);
+                var chunks = [];
+
+                for (var i = 0; i < totalChunks; i++) {
+                    var startSample = Math.floor(i * samplesPerChunk);
+                    var endSample = Math.min(audioBuffer.length, Math.floor(startSample + samplesPerChunk));
+                    var chunkWavBlob = await resampleAndExportWav(audioBuffer, startSample, endSample, targetSampleRate);
+                    
+                    chunks.push({
+                        chunkIndex: i,
+                        blob: chunkWavBlob,
+                        duration: (endSample - startSample) / origSampleRate
+                    });
+                }
+                return chunks;
+            } catch (e) {
+                return [{ chunkIndex: 0, blob: file, duration: 0 }];
+            }
+        }
+
+        async function resampleAndExportWav(audioBuffer, startSample, endSample, targetSampleRate) {
+            var frameCount = endSample - startSample;
+            var duration = frameCount / audioBuffer.sampleRate;
+            var targetLength = Math.ceil(duration * targetSampleRate);
+
+            var offlineCtx = new OfflineAudioContext(1, targetLength, targetSampleRate);
+            var src = offlineCtx.createBufferSource();
+
+            var tempBuffer = offlineCtx.createBuffer(audioBuffer.numberOfChannels, frameCount, audioBuffer.sampleRate);
+            for (var c = 0; c < audioBuffer.numberOfChannels; c++) {
+                tempBuffer.copyToChannel(audioBuffer.getChannelData(c).subarray(startSample, endSample), c);
+            }
+
+            src.buffer = tempBuffer;
+            src.connect(offlineCtx.destination);
+            src.start(0);
+
+            var renderedBuffer = await offlineCtx.startRendering();
+            return monoAudioBufferToWavBlob(renderedBuffer);
+        }
+
+        function monoAudioBufferToWavBlob(buffer) {
+            var length = buffer.length * 2 + 44;
+            var out = new DataView(new ArrayBuffer(length));
+            var sampleRate = buffer.sampleRate;
+            var channelData = buffer.getChannelData(0);
+            var pos = 0;
+
+            function writeString(str) {
+                for (var i = 0; i < str.length; i++) {
+                    out.setUint8(pos++, str.charCodeAt(i));
+                }
+            }
+
+            writeString('RIFF');
+            out.setUint32(pos, length - 8, true); pos += 4;
+            writeString('WAVE');
+            writeString('fmt ');
+            out.setUint32(pos, 16, true); pos += 4;
+            out.setUint16(pos, 1, true); pos += 2;
+            out.setUint16(pos, 1, true); pos += 2;
+            out.setUint32(pos, sampleRate, true); pos += 4;
+            out.setUint32(pos, sampleRate * 2, true); pos += 4;
+            out.setUint16(pos, 2, true); pos += 2;
+            out.setUint16(pos, 16, true); pos += 2;
+            writeString('data');
+            out.setUint32(pos, length - pos - 4, true); pos += 4;
+
+            for (var i = 0; i < channelData.length; i++) {
+                var sample = Math.max(-1, Math.min(1, channelData[i]));
+                sample = (0.5 + sample < 0 ? sample * 32768 : sample * 32767) | 0;
+                out.setInt16(pos, sample, true);
+                pos += 2;
+            }
+
+            return new Blob([out.buffer], { type: 'audio/wav' });
+        }
+
+        window.fileQueue = [];
+        window.isQueueProcessing = false;
+        window.currentLoadedSessionId = null;
+        window.currentLoadedFileName = '';
+        window.transcriptBlocks = [];
+        window.vocabList = [];
+        window.activeMobileTab = 'setup';
+        window.activeStudioSubView = 'transcript';
+        window.activeVocabMode = 'card';
+        window.activeVocabPosFilter = 'all';
+        window.activeVocabSearchQuery = '';
+        window.currentCardIndex = 0;
+        window.isCardFlipped = false;
+        window.isShuffled = false;
+        window.shuffledVocabList = [];
+        window.selectedHistoryIds = [];
+        window.speechRate = 0.85;
+
+        var sleep = function(ms) { return new Promise(function(resolve) { setTimeout(resolve, ms); }); };
+
+        // ---------- PRE-REQUEST SMART GUARD (事前判断＆トークン/レート制御エンジン) ----------
+        window.apiRateTracker = {
+            requestTimestamps: [],
+            maxRequestsPerMinute: 12,
+            
+            async guardRateLimit() {
+                var now = Date.now();
+                this.requestTimestamps = this.requestTimestamps.filter(function(ts) {
+                    return now - ts < 60000;
+                });
+
+                if (this.requestTimestamps.length >= this.maxRequestsPerMinute) {
+                    var oldestInWindow = this.requestTimestamps[0];
+                    var waitTime = 60000 - (now - oldestInWindow) + 500;
+                    if (waitTime > 0) {
+                        showToast('API制限回避のため ' + Math.ceil(waitTime / 1000) + ' 秒自動待機中...', 'info');
+                        await sleep(waitTime);
+                    }
+                }
+                this.requestTimestamps.push(Date.now());
+            }
+        };
+
+        function estimateChunkTokens(chunkBlocks) {
+            var totalIndoChars = 0;
+            var totalJapChars = 0;
+            chunkBlocks.forEach(function(b) {
+                totalIndoChars += (b.indonesian || '').length;
+                totalJapChars += (b.japanese || '').length;
+            });
+
+            var inputTokensEst = Math.ceil(totalIndoChars / 3.5) + Math.ceil(totalJapChars / 1.5) + 600;
+            var outputTokensEst = chunkBlocks.length * 200;
+
+            return {
+                inputTokens: inputTokensEst,
+                outputTokens: outputTokensEst,
+                isSafe: outputTokensEst < 6500
+            };
+        }
+
+        function translateErrorMessage(rawMessage) {
+            var str = String(rawMessage || '').toLowerCase();
+            if (str.includes('prepayment credits are depleted') || str.includes('billing#prepay')) {
+                return 'API前払いクレジットが不足しています。Google AI Studioでチャージしてください。';
+            }
+            if (str.includes('spend cap breached') || str.includes('quota exceeded') || str.includes('resourcehasexhausted')) {
+                return 'API利用上限（Quota）に達しました。時間をおいて再実行してください。';
+            }
+            if (str.includes('invalid authentication credentials') || str.includes('api_key_invalid') || str.includes('unauthorized') || str.includes('401')) {
+                return 'API Key認証エラー（401）です。有効なGoogle AI Studioキーを設定してください。';
+            }
+            if (str.includes('network') || str.includes('failed to fetch')) {
+                return 'ネットワーク接続が不安定です。通信状況をご確認ください。';
+            }
+            return rawMessage;
+        }
+
+        function formatOutputFileName(baseName) {
+            var clean = String(baseName || '解析データ').trim().replace(/\.[^/.]+$/, "");
+            clean = clean.replace(/^®\s*/, '');
+            return clean || '解析データ';
+        }
+
+        function setSpeechRate(val) {
+            var num = parseFloat(val);
+            if (isNaN(num)) num = 0.85;
+            window.speechRate = Math.max(0.6, Math.min(1.3, num));
+            var display = document.getElementById('speechRateDisplay');
+            if (display) display.textContent = window.speechRate.toFixed(2) + 'x';
+            var slider = document.getElementById('speechRateSlider');
+            if (slider) slider.value = window.speechRate;
+            
+            window.liveTtsEngine.updateActivePlaybackRate(window.speechRate);
         }
 
         function setFontSize(val) {
@@ -2188,6 +1318,7 @@ async function streamGeminiLiveSpeech(textToSpeak, blockId, isWord) {
         }
 
         function resetActiveSessionState(newFileName) {
+            window.liveTtsEngine.stopPlayback();
             window.currentLoadedSessionId = 'session-' + Date.now();
             window.currentLoadedFileName = newFileName || '新規セッション';
             window.transcriptBlocks = [];
@@ -2197,8 +1328,6 @@ async function streamGeminiLiveSpeech(textToSpeak, blockId, isWord) {
             window.isCardFlipped = false;
             window.isShuffled = false;
             window.shuffledVocabList = [];
-            window.ttsSentenceCache.clear();
-            window.ttsWordCache.clear();
             
             var searchInput = document.getElementById('vocabSearchInput');
             if (searchInput) searchInput.value = '';
@@ -2280,7 +1409,7 @@ async function streamGeminiLiveSpeech(textToSpeak, blockId, isWord) {
         };
 
         function initDropzoneEvents() {
-            var label = document.getElementById('whisperDropLabel');
+            var label = document.getElementById('fileDropLabel');
             if (!label) return;
             ['dragenter', 'dragover'].forEach(function(eventName) {
                 label.addEventListener(eventName, function(e) { e.preventDefault(); e.stopPropagation(); label.classList.add('dropzone-active'); }, false);
@@ -2290,18 +1419,11 @@ async function streamGeminiLiveSpeech(textToSpeak, blockId, isWord) {
             });
             label.addEventListener('drop', function(e) {
                 var files = e.dataTransfer.files;
-                if (files && files.length > 0) {
-                    var jsonFiles = Array.from(files).filter(function(f) { return f.name.toLowerCase().endsWith('.json'); });
-                    if (jsonFiles.length === 0) {
-                        showToast('JSONファイルを選択してください', 'error');
-                        return;
-                    }
-                    window.handleWhisperJsonChange({ target: { files: jsonFiles, value: '' } });
-                }
+                if (files && files.length > 0) processSelectedFiles(Array.from(files));
             }, false);
         }
 
-        async function fetchGeminiApi(apiKey, payload, isTtsRequest) {
+        async function fetchGeminiApi(apiKey, payload) {
             var cleanKey = String(apiKey || getApiKey() || '').trim().replace(/^["']|["']$/g, '');
             if (!cleanKey || cleanKey.length < 10) {
                 openModal('apiKeyModal');
@@ -2310,10 +1432,10 @@ async function streamGeminiLiveSpeech(textToSpeak, blockId, isWord) {
 
             await window.apiRateTracker.guardRateLimit();
 
-            var modelName = isTtsRequest ? 'gemini-3.8-flash-tts' : 'gemini-3.8-flash';
+            var modelName = 'gemini-2.5-flash';
             var url = 'https://generativelanguage.googleapis.com/v1beta/models/' + modelName + ':generateContent?key=' + encodeURIComponent(cleanKey);
 
-            if (!payload.generationConfig && !isTtsRequest) {
+            if (!payload.generationConfig) {
                 payload.generationConfig = { temperature: 0.1, maxOutputTokens: 8192 };
             }
 
@@ -2405,7 +1527,7 @@ async function streamGeminiLiveSpeech(textToSpeak, blockId, isWord) {
             writeString(view, 36, 'data');
             view.setUint32(40, dataSize, true);
 
-            var fadeSamples = Math.min(pcm16.length, Math.floor(sampleRate * 0.06)); // 60ms
+            var fadeSamples = Math.min(pcm16.length, Math.floor(sampleRate * 0.03)); // 30ms smooth tail fade
             var offset = 44;
             for (var i = 0; i < pcm16.length; i++, offset += 2) {
                 var sample = pcm16[i];
@@ -2451,13 +1573,13 @@ async function streamGeminiLiveSpeech(textToSpeak, blockId, isWord) {
                 return;
             }
 
-            var inputEl = document.getElementById('whisperJsonInput');
+            var btn = document.getElementById('startTranscribeBtn');
             var progressContainer = document.getElementById('chunkProgressContainer');
             var progressLabel = document.getElementById('chunkProgressLabel');
             var progressPercent = document.getElementById('chunkProgressPercent');
             var progressBar = document.getElementById('chunkProgressBar');
 
-            if (inputEl) inputEl.disabled = true;
+            if (btn) btn.disabled = true;
             if (progressContainer) progressContainer.classList.remove('hidden');
 
             for (var i = 0; i < files.length; i++) {
@@ -2529,7 +1651,7 @@ async function streamGeminiLiveSpeech(textToSpeak, blockId, isWord) {
                         }
                     };
 
-                    var resData = await fetchGeminiApi(apiKey, payload, false);
+                    var resData = await fetchGeminiApi(apiKey, payload);
                     var resultText = extractGeminiText(resData);
                     var parsedRes = safeParseTruncatedJson(resultText);
 
@@ -2595,9 +1717,9 @@ async function streamGeminiLiveSpeech(textToSpeak, blockId, isWord) {
                 await sleep(1500);
             }
 
-            if (inputEl) inputEl.disabled = false;
+            if (btn) btn.disabled = false;
             setTimeout(function() { if (progressContainer) progressContainer.classList.add('hidden'); }, 1000);
-            if (event && event.target) event.target.value = ''; 
+            event.target.value = ''; 
         };
 
         async function reanalyzeBlocksCore(blocks, apiKey, fileNameLabel, onProgress) {
@@ -2700,7 +1822,7 @@ async function streamGeminiLiveSpeech(textToSpeak, blockId, isWord) {
                 };
 
                 try {
-                    var chunkResponseData = await fetchGeminiApi(apiKey, chunkPayload, false);
+                    var chunkResponseData = await fetchGeminiApi(apiKey, chunkPayload);
                     var chunkRawText = extractGeminiText(chunkResponseData);
                     var chunkParsed = safeParseTruncatedJson(chunkRawText);
 
@@ -2863,7 +1985,7 @@ async function streamGeminiLiveSpeech(textToSpeak, blockId, isWord) {
                     }
                 };
 
-                var resData = await fetchGeminiApi(apiKey, payload, false);
+                var resData = await fetchGeminiApi(apiKey, payload);
                 var rawText = extractGeminiText(resData);
                 var parsed = safeParseTruncatedJson(rawText);
                 var subBlocks = Array.isArray(parsed) ? parsed : (parsed.transcript || parsed.blocks || parsed.items || parsed.data || []);
@@ -3072,67 +2194,46 @@ async function streamGeminiLiveSpeech(textToSpeak, blockId, isWord) {
                 localStorage.setItem('suarateks_gemini_key', clean);
                 showToast('API Keyを保存しました！', 'info');
                 closeModal('apiKeyModal');
-                prewarmLiveConnection();
             } else {
                 showToast('有効なAPI Keyを入力してください', 'error');
             }
         }
 
-        async function speakSentenceGeminiTTS(textToSpeak, blockId) {
-            if (blockId && window.activeSpeechState.blockId === blockId) {
-                if (window.activeSpeechState.audioEl) {
-                    if (window.activeSpeechState.audioEl.paused) {
-                        window.activeSpeechState.audioEl.play();
-                        window.activeSpeechState.isPlaying = true;
-                        updateBlockToggleUI(blockId, 'playing');
-                        return;
-                    } else {
-                        window.activeSpeechState.audioEl.pause();
-                        window.activeSpeechState.isPlaying = false;
-                        updateBlockToggleUI(blockId, 'paused');
-                        return;
-                    }
-                }
-                if (window.activeSpeechState.isPlaying) {
-                    stopAllSpeech();
-                    return;
-                }
-            }
-
-            stopAllSpeech();
-            await streamGeminiLiveSpeech(textToSpeak, blockId, false);
+        // ---------- High-Speed Live TTS Trigger Functions ----------
+        function speakSentenceLiveTTS(textToSpeak, blockId) {
+            window.liveTtsEngine.speak(textToSpeak, {
+                isWord: false,
+                blockId: blockId
+            });
         }
 
-        async function speakWordGeminiTTS(wordText) {
-            var cleanWord = String(wordText || '').replace(/^[.,!?;:"'()\[\]{}«»„“”‘’]+|[.,!?;:"'()\[\]{}«»„“”‘’]+$/g, '').trim();
-            if (!cleanWord) cleanWord = String(wordText || '').trim();
-            if (!cleanWord) return;
-
-            stopAllSpeech();
-            await streamGeminiLiveSpeech(cleanWord, null, true);
+        function speakWordLiveTTS(wordText, el) {
+            window.liveTtsEngine.speak(wordText, {
+                isWord: true,
+                wordEl: el || null
+            });
         }
 
         function toggleSpeechBlock(blockId) {
             var cleanId = blockId.replace(/^[tg]-/, '');
             var block = window.transcriptBlocks.find(function(b) { return b.id === cleanId; });
             if (!block) return;
-            speakSentenceGeminiTTS(block.indonesian, blockId);
+            speakSentenceLiveTTS(block.indonesian, blockId);
         }
 
         function updateBlockToggleUI(blockId, state) {
             var btn = document.getElementById('btn-toggle-' + blockId);
             if (!btn) return;
-            if (state === 'loading') btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin text-amber-500"></i><span>生成中</span>';
-            else if (state === 'playing') btn.innerHTML = '<i class="fa-solid fa-pause text-red-500"></i><span>一時停止</span>';
-            else if (state === 'paused') btn.innerHTML = '<i class="fa-solid fa-play text-amber-500"></i><span>再開</span>';
-            else btn.innerHTML = '<i class="fa-solid fa-play"></i><span>ナレーション再生</span>';
+            if (state === 'loading') btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin text-amber-500"></i><span>接続中</span>';
+            else if (state === 'playing') btn.innerHTML = '<i class="fa-solid fa-stop text-red-500"></i><span>停止</span>';
+            else btn.innerHTML = '<i class="fa-solid fa-play text-[10px]"></i><span>ナレーション再生</span>';
         }
 
-        function renderClickableIndonesianWords(text, blockId) {
+        function renderClickableIndonesianWords(text) {
             if (!text) return '';
             var words = text.split(/\s+/);
-            return words.map(function(w, idx) {
-                return '<span class="word-clickable" onclick="speakWordGeminiTTS(\'' + escapeHtml(w) + '\')" title="単語音声をGemini TTSで再生">' + escapeHtml(w) + '</span>';
+            return words.map(function(w) {
+                return '<span class="word-clickable" onclick="speakWordLiveTTS(this.textContent, this)" title="クリックで単語を即時発音">' + escapeHtml(w) + '</span>';
             }).join(' ');
         }
 
@@ -3147,7 +2248,7 @@ async function streamGeminiLiveSpeech(textToSpeak, blockId, isWord) {
             if (emptyState) emptyState.classList.add('hidden');
             var html = '';
             window.transcriptBlocks.forEach(function(block, idx) {
-                var clickableIndo = renderClickableIndonesianWords(block.indonesian, 't-' + block.id);
+                var clickableIndo = renderClickableIndonesianWords(block.indonesian);
                 html += '<div class="bg-white dark:bg-slate-800 p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm space-y-2">' +
                     '<div class="flex items-center justify-between text-xs text-slate-500 pb-1 border-b border-slate-100 dark:border-slate-700">' +
                         '<div class="flex items-center gap-1.5">' +
@@ -3178,12 +2279,12 @@ async function streamGeminiLiveSpeech(textToSpeak, blockId, isWord) {
             if (emptyState) emptyState.classList.add('hidden');
             var html = '';
             window.transcriptBlocks.forEach(function(block, idx) {
-                var clickableIndo = renderClickableIndonesianWords(block.indonesian, 'g-' + block.id);
+                var clickableIndo = renderClickableIndonesianWords(block.indonesian);
                 html += '<div class="bg-white dark:bg-slate-800 p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm space-y-2.5">' +
                     '<div class="flex items-center justify-between text-xs pb-1 border-b border-slate-100 dark:border-slate-700">' +
                         '<span class="font-extrabold text-blue-700 bg-blue-100 dark:bg-blue-950/80 px-2.5 py-0.5 rounded-full text-[11px]">文節 #' + (idx + 1) + '</span>' +
-                        '<button id="btn-toggle-g-' + block.id + '" onclick="toggleSpeechBlock(\'g-' + block.id + '\')" class="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-700 text-xs font-bold">' +
-                            '<i class="fa-solid fa-play text-[9px]"></i><span>再生</span>' +
+                        '<button id="btn-toggle-g-' + block.id + '" onclick="toggleSpeechBlock(\'g-' + block.id + '\')" class="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-700 text-xs font-bold flex items-center gap-1">' +
+                            '<i class="fa-solid fa-play text-[9px]"></i><span>ナレーション再生</span>' +
                         '</button>' +
                     '</div>' +
                     '<div class="bg-slate-50 dark:bg-slate-900/80 p-2.5 rounded-lg border-l-4 border-blue-500 space-y-1">' +
@@ -3258,7 +2359,7 @@ async function streamGeminiLiveSpeech(textToSpeak, blockId, isWord) {
                                 '<span class="text-[10px] font-bold px-1.5 py-0.2 rounded bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300 shrink-0">' + getPosLabel(v.pos) + '</span>' +
                                 keyTag +
                                 '<h4 class="dynamic-text-indo font-extrabold text-slate-800 dark:text-slate-100 truncate">' + hIndo + '</h4>' +
-                                '<button onclick="speakWordGeminiTTS(\'' + escapeHtml(v.indonesian) + '\')" class="text-slate-400 hover:text-emerald-500 p-1 shrink-0" title="単語音声をGemini TTSで再生"><i class="fa-solid fa-volume-high text-xs"></i></button>' +
+                                '<button data-word="' + escapeHtml(v.indonesian) + '" onclick="speakWordLiveTTS(this.dataset.word, this)" class="text-slate-400 hover:text-emerald-500 p-1 shrink-0 rounded transition" title="単語音声を即時再生"><i class="fa-solid fa-volume-high text-xs"></i></button>' +
                             '</div>' +
                             '<p class="dynamic-text-ja text-emerald-700 dark:text-emerald-400 font-bold">' + hJap + '</p>' +
                         '</div>' +
@@ -3520,12 +2621,11 @@ async function streamGeminiLiveSpeech(textToSpeak, blockId, isWord) {
             });
 
             var mergedTitle = formatOutputFileName('結合_' + titleParts.join('_').substring(0, 20));
+            window.liveTtsEngine.stopPlayback();
             window.currentLoadedSessionId = 'session-merged-' + Date.now();
             window.currentLoadedFileName = mergedTitle;
             window.transcriptBlocks = mergedBlocks;
             window.vocabList = Array.from(mergedVocabMap.values());
-            window.ttsSentenceCache.clear();
-            window.ttsWordCache.clear();
             updateActiveSessionBadge();
             renderTranscriptContainer();
             renderGrammarContainer();
@@ -3558,12 +2658,11 @@ async function streamGeminiLiveSpeech(textToSpeak, blockId, isWord) {
         async function loadHistoryItem(id) {
             var found = await dbGetSession(id);
             if (found) {
+                window.liveTtsEngine.stopPlayback();
                 window.currentLoadedSessionId = found.id;
                 window.currentLoadedFileName = found.fileName || '';
                 window.transcriptBlocks = found.blocks || [];
                 window.vocabList = found.vocab || [];
-                window.ttsSentenceCache.clear();
-                window.ttsWordCache.clear();
                 updateActiveSessionBadge();
                 renderTranscriptContainer();
                 renderGrammarContainer();
@@ -3631,12 +2730,11 @@ async function streamGeminiLiveSpeech(textToSpeak, blockId, isWord) {
             renderHistoryList(history);
 
             if (lastLoadedData) {
+                window.liveTtsEngine.stopPlayback();
                 window.currentLoadedSessionId = lastLoadedData.id;
                 window.currentLoadedFileName = lastLoadedData.fileName;
                 window.transcriptBlocks = lastLoadedData.blocks;
                 window.vocabList = lastLoadedData.vocab;
-                window.ttsSentenceCache.clear();
-                window.ttsWordCache.clear();
                 updateActiveSessionBadge();
                 renderTranscriptContainer();
                 renderGrammarContainer();
@@ -3730,8 +2828,8 @@ async function streamGeminiLiveSpeech(textToSpeak, blockId, isWord) {
             setFontSize(20);
             setSpeechRate(0.85);
             loadHistoryFromStorage();
+            updateTtsCacheCountUI();
             initDropzoneEvents();
-            prewarmLiveConnection();
         });
     </script>
 </body>
