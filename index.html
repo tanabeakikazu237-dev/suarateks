@@ -180,189 +180,189 @@
                         </button>
                         <button id="btnMergeSelected" disabled onclick="mergeSelectedHistories()" class="px-1.5 py-0.5 bg-slate-200 text-slate-400 rounded text-[9px] font-bold transition flex items-center gap-0.5 opacity-60 shrink-0 whitespace-nowrap cursor-not-allowed">
                             <i class="fa-solid fa-code-merge"></i> 結合
-                        </button>
-                        <button id="btnSaveSelected" disabled onclick="saveSelectedHistories()" class="px-1.5 py-0.5 bg-slate-200 text-slate-400 rounded text-[9px] font-bold transition flex items-center gap-0.5 opacity-60 shrink-0 whitespace-nowrap cursor-not-allowed">
-                            <i class="fa-solid fa-download"></i> 保存
-                        </button>
-                        <button onclick="clearHistory()" class="px-1.5 py-0.5 bg-slate-100 hover:bg-rose-100 text-slate-500 hover:text-rose-600 rounded text-[9px] font-bold transition shrink-0 whitespace-nowrap">消去</button>
-                    </div>
-                </div>
+        // ---------- GEMINI STREAMING TTS (HTTPS SSE ストリーミング + Iapetus + IndexedDB WAVキャッシュ) ----------
+        async function streamGeminiLiveTTS(textToSpeak, blockId, cacheKey, myToken) {
+            var cleanKey = String(getApiKey() || '').trim().replace(/^["']|["']$/g, '');
+            var streamUrl = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:streamGenerateContent?alt=sse&key=' + encodeURIComponent(cleanKey);
 
-                <div id="historyList" class="space-y-1 flex-1 overflow-y-auto max-h-[220px] pr-0.5">
-                    <p class="text-xs text-slate-400 py-1.5 text-center">読み込み中...</p>
-                </div>
+            var AudioContextClass = window.AudioContext || window.webkitAudioContext;
+            var audioCtx = new AudioContextClass({ sampleRate: 24000 });
+            if (audioCtx.state === 'suspended') {
+                await audioCtx.resume();
+            }
 
-                <div class="pt-1.5 border-t border-slate-100 dark:border-slate-700 mt-1 shrink-0">
-                    <label class="w-full py-1 bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 text-slate-700 dark:text-slate-200 rounded text-[10px] font-bold flex items-center justify-center gap-1 cursor-pointer transition">
-                        <i class="fa-solid fa-file-import"></i> 履歴JSONインポート
-                        <input type="file" accept=".json" multiple onchange="importHistoryBackup(event)" class="hidden">
-                    </label>
-                </div>
-            </div>
-        </div>
+            var abortController = new AbortController();
+            var activeSources = [];
+            window.activeSpeechState = {
+                blockId: blockId || null,
+                audioEl: null,
+                audioCtx: audioCtx,
+                ws: { close: function() { abortController.abort(); } },
+                activeSources: activeSources,
+                isPlaying: true,
+                isPaused: false
+            };
 
-        <!-- Right Studio Panel -->
-        <div id="panelTranscript" class="hidden md:flex flex-1 flex-col bg-slate-50 dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden shadow-sm min-h-0">
-            
-            <div class="bg-white dark:bg-slate-800 px-2 sm:px-3 py-1.5 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between gap-1 shrink-0 overflow-x-auto hide-scrollbar">
-                <div class="flex items-center gap-1 bg-slate-100 dark:bg-slate-900 p-1 rounded-xl shrink-0 overflow-x-auto hide-scrollbar max-w-full">
-                    <button id="navTabTranscript" onclick="setStudioSubView('transcript')" class="no-wrap-tab px-2 sm:px-3 py-1 rounded-lg text-xs font-extrabold bg-red-600 text-white shadow-md transition flex items-center gap-1 shrink-0">
-                        <i class="fa-solid fa-align-left text-[10px]"></i> 本文
-                    </button>
-                    <button id="navTabGrammar" onclick="setStudioSubView('grammar')" class="no-wrap-tab px-2 sm:px-3 py-1 rounded-lg text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-200 transition flex items-center gap-1 shrink-0">
-                        <i class="fa-solid fa-diagram-project text-[10px]"></i> 文法解剖
-                    </button>
-                    <button id="navTabVocab" onclick="setStudioSubView('vocab')" class="no-wrap-tab px-2 sm:px-3 py-1 rounded-lg text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-200 transition flex items-center gap-1 shrink-0">
-                        <i class="fa-solid fa-book-open text-[10px]"></i> 単語帳 (<span id="vocabCountBadge">0</span>)
-                    </button>
-                    <button id="btnReanalyzeText" onclick="reanalyzeCurrentTranscript()" class="no-wrap-tab px-1.5 sm:px-2 py-1 bg-amber-500 hover:bg-amber-600 text-white rounded-lg text-[9px] sm:text-xs font-extrabold shadow-sm transition flex items-center gap-1 shrink-0 ml-0.5 whitespace-nowrap" title="現在のセッションを深掘り再解析">
-                        <i class="fa-solid fa-rotate-right text-[9px]"></i> 再解析
-                    </button>
-                </div>
-
-                <div class="flex items-center gap-1 bg-slate-100 dark:bg-slate-900 px-1.5 py-0.5 rounded-lg border border-slate-200 dark:border-slate-700 shrink-0">
-                    <span class="text-[9px] font-extrabold text-slate-500 shrink-0">文字</span>
-                    <button onclick="adjustFontSize(-1)" class="w-4 h-4 flex items-center justify-center rounded bg-white dark:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold hover:bg-slate-200 text-xs shrink-0">-</button>
-                    <input type="range" min="20" max="30" value="20" oninput="setFontSize(this.value)" class="fontSizeSlider w-8 sm:w-10 accent-red-600 cursor-pointer shrink-0">
-                    <button onclick="adjustFontSize(1)" class="w-4 h-4 flex items-center justify-center rounded bg-white dark:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold hover:bg-slate-200 text-xs shrink-0">+</button>
-                    <span class="fontSizeDisplayPt text-[9px] font-black text-red-600 w-6 text-right shrink-0">20pt</span>
-                </div>
-            </div>
-
-            <!-- Transcript Subview -->
-            <div id="transcriptView" class="flex-1 p-3 overflow-y-auto space-y-3">
-                <div id="emptyState" class="h-full flex flex-col items-center justify-center text-xs text-slate-400 font-bold gap-2">
-                    <i class="fa-solid fa-file-audio text-3xl text-slate-300 dark:text-slate-700"></i>
-                    <span>音声またはJSONファイルを選択して「解析スタート」を押してください</span>
-                </div>
-                <div id="transcriptContainer" class="space-y-3"></div>
-            </div>
-
-            <!-- Grammar Subview -->
-            <div id="grammarView" class="hidden flex-1 p-3 overflow-y-auto space-y-3">
-                <div id="grammarEmptyState" class="h-full flex flex-col items-center justify-center text-xs text-slate-400 font-bold gap-2">
-                    <i class="fa-solid fa-diagram-project text-3xl text-slate-300 dark:text-slate-700"></i>
-                    <span>文法解剖データがありません</span>
-                </div>
-                <div id="grammarContainer" class="space-y-3"></div>
-            </div>
-
-            <!-- Vocab Subview -->
-            <div id="vocabView" class="hidden flex-1 flex-col overflow-y-auto p-2 sm:p-3 space-y-2">
-                <div class="bg-white dark:bg-slate-800 p-2 sm:p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 space-y-2 shrink-0">
-                    <div class="flex items-center gap-2">
-                        <input type="text" id="vocabSearchInput" oninput="window.activeVocabSearchQuery=this.value; renderVocabContainer();" placeholder="単語・訳・原形を検索..." class="flex-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs font-bold focus:outline-none focus:border-red-500">
-                        <button id="btnModeCard" onclick="setVocabMode('card')" class="px-2.5 py-1 text-xs font-extrabold rounded-lg bg-red-600 text-white shadow transition">カード</button>
-                        <button id="btnModeList" onclick="setVocabMode('list')" class="px-2.5 py-1 text-xs font-bold rounded-lg bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-200 transition">一覧</button>
-                    </div>
-                    <div class="flex items-center gap-1 flex-wrap text-[10px] font-bold">
-                        <button data-pos="all" onclick="setVocabPosFilter('all')" class="btn-pos-filter px-2 py-0.5 rounded-lg bg-red-600 text-white">すべて</button>
-                        <button data-pos="noun" onclick="setVocabPosFilter('noun')" class="btn-pos-filter px-2 py-0.5 rounded-lg bg-slate-100 text-slate-600">名詞</button>
-                        <button data-pos="verb" onclick="setVocabPosFilter('verb')" class="btn-pos-filter px-2 py-0.5 rounded-lg bg-slate-100 text-slate-600">動詞</button>
-                        <button data-pos="adjective" onclick="setVocabPosFilter('adjective')" class="btn-pos-filter px-2 py-0.5 rounded-lg bg-slate-100 text-slate-600">形容詞</button>
-                        <button data-pos="adverb" onclick="setVocabPosFilter('adverb')" class="btn-pos-filter px-2 py-0.5 rounded-lg bg-slate-100 text-slate-600">副詞</button>
-                    </div>
-                </div>
-
-                <div id="vocabEmptyState" class="h-full flex flex-col items-center justify-center text-xs text-slate-400 font-bold gap-2 py-8">
-                    <i class="fa-solid fa-book-bookmark text-3xl text-slate-300 dark:text-slate-700"></i>
-                    <span>単語データがありません</span>
-                </div>
-                <div id="vocabListContainer" class="hidden flex-1 overflow-y-auto space-y-2"></div>
-                
-                <div id="vocabCardContainer" class="hidden flex-1 flex-col items-center justify-start p-1 w-full my-auto">
-                    <div class="w-full max-w-sm flex justify-between items-center text-xs font-bold text-slate-500 mb-2 shrink-0">
-                        <span id="flashcardProgressLabel">1 / 1</span>
-                        <button onclick="toggleShuffleCards()" class="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-[11px] hover:bg-slate-200"><i class="fa-solid fa-shuffle"></i> シャッフル</button>
-                    </div>
-
-                    <div onclick="flipFlashcard()" class="w-full max-w-sm h-48 sm:h-56 perspective-1000 cursor-pointer shrink-0">
-                        <div id="flashcardInner" class="relative w-full h-full transform-style-3d shadow-md rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800">
-                            <div class="absolute inset-0 w-full h-full backface-hidden p-4 flex flex-col justify-between rounded-2xl bg-white dark:bg-slate-800">
-                                <span id="cardBadgeFront" class="self-start text-[10px] font-bold px-2 py-0.5 rounded bg-red-100 text-red-700 dark:bg-red-950 dark:text-red-300">品詞</span>
-                                <div class="text-center space-y-1.5 my-auto">
-                                    <h2 id="cardIndoText" class="dynamic-text-indo font-black text-slate-800 dark:text-slate-100">---</h2>
-                                    <p class="text-[10px] text-slate-400">タップして裏面を表示</p>
-                                </div>
-                                <div class="text-right shrink-0">
-                                    <button onclick="event.stopPropagation(); speakWordGeminiTTS(document.getElementById('cardIndoText').innerText)" class="p-1.5 text-slate-400 hover:text-emerald-500" title="単語音声をGemini TTSで再生">
-                                        <i class="fa-solid fa-volume-high text-sm"></i>
-                                    </button>
-                                </div>
-                            </div>
-
-                            <div class="absolute inset-0 w-full h-full backface-hidden rotate-y-180 p-4 flex flex-col justify-between rounded-2xl bg-emerald-50 dark:bg-slate-800 border-2 border-emerald-500">
-                                <span id="cardPosBack" class="self-start text-[10px] font-bold text-emerald-800 dark:text-emerald-300">品詞詳細</span>
-                                <div class="text-center space-y-1 my-auto">
-                                    <h3 id="cardJapText" class="dynamic-text-ja font-extrabold text-emerald-800 dark:text-emerald-300">---</h3>
-                                    <p id="cardContextFull" class="text-[11px] text-slate-600 dark:text-slate-400 italic line-clamp-2">---</p>
-                                </div>
-                                <div class="text-right shrink-0">
-                                    <button onclick="event.stopPropagation(); speakWordGeminiTTS(document.getElementById('cardIndoText').innerText)" class="p-1.5 text-slate-400 hover:text-emerald-500" title="単語音声をGemini TTS (Iapetus) で再生">
-                                        <i class="fa-solid fa-volume-high text-sm"></i>
-                                    </button>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-
-                    <div class="flex gap-2 mt-3 w-full max-w-sm shrink-0 mb-1">
-                        <button onclick="nextFlashcard(false)" class="flex-1 py-1.5 bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-bold hover:bg-slate-300">要復習</button>
-                        <button onclick="nextFlashcard(true)" class="flex-1 py-1.5 bg-emerald-600 text-white rounded-xl text-xs font-bold shadow hover:bg-emerald-700">習得済み</button>
-                    </div>
-                </div>
-            </div>
-
-        </div>
-
-    </div>
-
-    <!-- Gemini API Key Modal -->
-    <div id="apiKeyModal" class="fixed inset-0 bg-slate-900/60 hidden flex items-center justify-center p-4 z-50">
-        <div class="bg-white dark:bg-slate-800 rounded-xl p-4 max-w-sm w-full space-y-3 shadow-xl border border-slate-200 dark:border-slate-700">
-            <h3 class="font-bold text-sm text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
-                <i class="fa-solid fa-key text-amber-500"></i> Gemini API Key 設定
-            </h3>
-            <div id="apiKeyNotice" class="hidden p-2 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 rounded text-[11px] text-amber-800 dark:text-amber-200 font-medium leading-snug">
-                <i class="fa-solid fa-triangle-exclamation mr-1 text-amber-600"></i> APIキー認証エラーです。Google AI Studioで新しいAPI Keyを取得・作成して貼り付けてください。
-            </div>
-            <p class="text-[10px] text-slate-400">Google AI Studio (https://aistudio.google.com/) で取得した API Key を入力してください</p>
-            <input type="password" id="apiKeyInput" placeholder="API Key (AQ... または AIza...)" class="w-full px-3 py-2 rounded border border-slate-300 dark:border-slate-600 text-xs dark:bg-slate-900 font-mono text-slate-800 dark:text-slate-100 focus:outline-none focus:border-red-500">
-            <div class="flex justify-end gap-2">
-                <button onclick="closeModal('apiKeyModal')" class="px-3 py-1 text-xs text-slate-500 hover:text-slate-700">キャンセル</button>
-                <button onclick="saveApiKeyFromModal()" class="px-3 py-1 bg-red-600 hover:bg-red-700 text-white rounded text-xs font-bold">保存して再開</button>
-            </div>
-        </div>
-    </div>
-
-    <script>
-        // DB Config for History Sessions
-        const DB_NAME = 'SuaraTeksIDProDB';
-        const DB_VERSION = 1;
-        const STORE_NAME = 'sessions';
-
-        // DB Config for Persistent TTS Audio Cache (SuaraTeksTTSCacheDB)
-        const TTS_CACHE_DB_NAME = 'SuaraTeksTTSCacheDB';
-        const TTS_CACHE_DB_VERSION = 1;
-        const TTS_CACHE_STORE = 'audio_cache';
-
-        const INDO_STOP_WORDS = new Set([
-            'a','di','ke','dan','yang','ini','itu','ada','dari','pada','atau','untuk','agar','bisa','sudah',
-            'saya','anda','mereka','kita','kami','dia','ia','ya','tidak','bukan','pula','lagi','juga','saja',
-            'dengan','oleh','maka','kalau','sebab','karena','bahwa','saat','ketika','ada','adalah'
-        ]);
-
-        function openIndexedDB() {
-            return new Promise((resolve, reject) => {
-                var request = indexedDB.open(DB_NAME, DB_VERSION);
-                request.onerror = () => reject(request.error);
-                request.onsuccess = () => resolve(request.result);
-                request.onupgradeneeded = (event) => {
-                    var db = event.target.result;
-                    if (!db.objectStoreNames.contains(STORE_NAME)) {
-                        db.createObjectStore(STORE_NAME, { keyPath: 'id' });
+            var payload = {
+                contents: [{ parts: [{ text: textToSpeak }] }],
+                generationConfig: {
+                    responseModalities: ["AUDIO"],
+                    speechConfig: {
+                        voiceConfig: {
+                            prebuiltVoiceConfig: { voiceName: "Iapetus" }
+                        }
                     }
-                };
+                }
+            };
+
+            var response = await fetch(streamUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+                signal: abortController.signal
+            });
+
+            if (!response.ok) {
+                try { audioCtx.close(); } catch (e) {}
+                var errDetail = await response.text();
+                try {
+                    var parsedErr = JSON.parse(errDetail);
+                    if (parsedErr.error && parsedErr.error.message) errDetail = parsedErr.error.message;
+                } catch (e) {}
+                throw new Error(translateErrorMessage(errDetail));
+            }
+
+            var reader = response.body.getReader();
+            var decoder = new TextDecoder('utf-8');
+            var sseBuffer = '';
+            var pcmChunks = [];
+            var sampleRate = 24000;
+            var nextStartTime = 0;
+            var hasStartedAudio = false;
+            var scheduledEndCount = 0;
+            var completedSourceCount = 0;
+            var isStreamDone = false;
+
+            return new Promise(function(resolve, reject) {
+                function checkAllFinished() {
+                    if (isStreamDone && completedSourceCount >= scheduledEndCount) {
+                        if (pcmChunks.length > 0 && window.ttsPlaybackToken === myToken) {
+                            var totalLen = 0;
+                            pcmChunks.forEach(function(c) { totalLen += c.length; });
+                            var combinedPcm = new Int16Array(totalLen);
+                            var offset = 0;
+                            pcmChunks.forEach(function(c) {
+                                combinedPcm.set(c, offset);
+                                offset += c.length;
+                            });
+                            var wavBlob = pcmToWav(combinedPcm, sampleRate);
+                            saveTTSCache(cacheKey, wavBlob).then(function() {
+                                var objUrl = URL.createObjectURL(wavBlob);
+                                window.ttsSentenceCache.set(cacheKey, objUrl);
+                            }).catch(function() {});
+                        }
+                        try { audioCtx.close(); } catch (e) {}
+                        resolve();
+                    }
+                }
+
+                function processJsonEvent(jsonStr) {
+                    if (!jsonStr || jsonStr === '[DONE]') return;
+                    try {
+                        var msg = JSON.parse(jsonStr);
+                        var parts = msg.candidates && msg.candidates[0] && msg.candidates[0].content && msg.candidates[0].content.parts;
+                        if (!Array.isArray(parts)) return;
+
+                        for (var i = 0; i < parts.length; i++) {
+                            var part = parts[i];
+                            if (part.inlineData && part.inlineData.data) {
+                                if (part.inlineData.mimeType) {
+                                    var rateMatch = part.inlineData.mimeType.match(/rate=(\d+)/);
+                                    if (rateMatch) sampleRate = parseInt(rateMatch[1], 10);
+                                }
+
+                                var pcmBuffer = base64ToArrayBuffer(part.inlineData.data);
+                                var pcm16 = new Int16Array(pcmBuffer);
+                                pcmChunks.push(pcm16);
+
+                                var float32 = new Float32Array(pcm16.length);
+                                for (var s = 0; s < pcm16.length; s++) {
+                                    float32[s] = pcm16[s] / 32768.0;
+                                }
+
+                                var audioBuffer = audioCtx.createBuffer(1, float32.length, sampleRate);
+                                audioBuffer.getChannelData(0).set(float32);
+
+                                var source = audioCtx.createBufferSource();
+                                source.buffer = audioBuffer;
+                                var rate = window.speechRate || 0.85;
+                                source.playbackRate.value = rate;
+                                source.connect(audioCtx.destination);
+
+                                var now = audioCtx.currentTime;
+                                if (nextStartTime < now) {
+                                    nextStartTime = now + 0.02;
+                                }
+                                source.start(nextStartTime);
+                                nextStartTime += (audioBuffer.duration / rate);
+
+                                activeSources.push(source);
+                                scheduledEndCount++;
+
+                                if (!hasStartedAudio) {
+                                    hasStartedAudio = true;
+                                    if (blockId) updateBlockToggleUI(blockId, 'playing');
+                                }
+
+                                source.onended = function() {
+                                    completedSourceCount++;
+                                    checkAllFinished();
+                                };
+                            }
+                        }
+                    } catch (e) {}
+                }
+
+                (async function readLoop() {
+                    try {
+                        while (true) {
+                            if (window.ttsPlaybackToken !== myToken) {
+                                try { reader.cancel(); } catch (e) {}
+                                return;
+                            }
+                            var result = await reader.read();
+                            if (result.done) break;
+
+                            sseBuffer += decoder.decode(result.value, { stream: true });
+                            var lines = sseBuffer.split(/\r?\n/);
+                            sseBuffer = lines.pop() || '';
+
+                            for (var l = 0; l < lines.length; l++) {
+                                var line = lines[l].trim();
+                                if (line.startsWith('data:')) {
+                                    processJsonEvent(line.slice(5).trim());
+                                }
+                            }
+                        }
+
+                        if (sseBuffer.trim().startsWith('data:')) {
+                            processJsonEvent(sseBuffer.trim().slice(5).trim());
+                        }
+
+                        if (!hasStartedAudio) {
+                            try { audioCtx.close(); } catch (e) {}
+                            reject(new Error('Gemini TTS (Iapetus) 音声データの生成に失敗しました'));
+                            return;
+                        }
+
+                        isStreamDone = true;
+                        checkAllFinished();
+                    } catch (readErr) {
+                        if (window.ttsPlaybackToken !== myToken) return;
+                        try { audioCtx.close(); } catch (e) {}
+                        reject(readErr);
+                    }
+                })();
             });
         }
 
@@ -552,8 +552,9 @@
         window.ttsWordCache = new Map();
         window.ttsInflightMap = new Map();
         window.ttsPlaybackToken = 0;
+        window.ttsPrefetchToken = 0;
 
-        window.activeSpeechState = { blockId: null, audioEl: null, isPlaying: false };
+        window.activeSpeechState = { blockId: null, audioEl: null, audioCtx: null, ws: null, isPlaying: false, isPaused: false };
 
         // Interaction state variables for double tap vs single tap
         window.wordClickTimer = null;
@@ -636,6 +637,11 @@
             if (slider) slider.value = window.speechRate;
             if (window.activeSpeechState.audioEl) {
                 window.activeSpeechState.audioEl.playbackRate = window.speechRate;
+            }
+            if (window.activeSpeechState.activeSources) {
+                window.activeSpeechState.activeSources.forEach(function(src) {
+                    try { src.playbackRate.value = window.speechRate; } catch (e) {}
+                });
             }
         }
 
@@ -1218,7 +1224,6 @@
 
                     window.transcriptBlocks = formattedBlocks;
                     renderTranscriptContainer();
-                    prefetchBlocksTTS(0, 2);
 
                     if (window.innerWidth < 768) switchMobileTab('transcript');
 
@@ -1623,7 +1628,6 @@
 
             window.transcriptBlocks = allCombinedBlocks;
             renderTranscriptContainer();
-            prefetchBlocksTTS(0, 2);
             if (window.innerWidth < 768) switchMobileTab('transcript');
 
             var cleanFileName = formatOutputFileName(file.name);
@@ -1818,6 +1822,15 @@
 
         function stopAllSpeech() {
             window.ttsPlaybackToken++;
+            window.ttsPrefetchToken++;
+            if (window.activeSpeechState.ws) {
+                try { window.activeSpeechState.ws.close(); } catch (e) {}
+                window.activeSpeechState.ws = null;
+            }
+            if (window.activeSpeechState.audioCtx) {
+                try { window.activeSpeechState.audioCtx.close(); } catch (e) {}
+                window.activeSpeechState.audioCtx = null;
+            }
             if (window.activeSpeechState.audioEl) {
                 window.activeSpeechState.audioEl.pause();
                 window.activeSpeechState.audioEl = null;
@@ -1828,120 +1841,190 @@
             if (window.activeSpeechState.blockId) {
                 updateBlockToggleUI(window.activeSpeechState.blockId, 'stopped');
             }
-            window.activeSpeechState = { blockId: null, audioEl: null, isPlaying: false };
+            window.activeSpeechState = { blockId: null, audioEl: null, audioCtx: null, ws: null, isPlaying: false, isPaused: false };
         }
 
-        // ---------- 2. ピリオド単位での文分割ヘルパー ----------
-        function splitIntoTtsSentences(text) {
-            var raw = String(text || '').trim();
-            if (!raw) return [];
-            var parts = raw.match(/[^.!?。！？]+(?:[.!?。！？]+["'”’」』）)]*|$)/g);
-            if (!parts) return [raw];
-            var result = [];
-            parts.forEach(function(p) {
-                var trimmed = p.trim();
-                if (!trimmed) return;
-                if (result.length > 0 && trimmed.length < 15) {
-                    result[result.length - 1] += ' ' + trimmed;
-                } else {
-                    result.push(trimmed);
-                }
-            });
-            return result.length > 0 ? result : [raw];
-        }
+        // ---------- GEMINI MULTIMODAL LIVE API (WebSocketリアルタイムストリーミング + Iapetus + IndexedDB WAVキャッシュ) ----------
+        async function streamGeminiLiveTTS(textToSpeak, blockId, cacheKey, myToken) {
+            var cleanKey = String(getApiKey() || '').trim().replace(/^["']|["']$/g, '');
+            var wsUrl = 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=' + encodeURIComponent(cleanKey);
 
-        // ---------- 1 & 2 共通: 単一文のTTS取得・IndexedDBキャッシュ（重複リクエスト統合付き） ----------
-        async function fetchOrGetCachedSentenceAudioUrl(sentenceText, apiKey) {
-            var cleanSentence = String(sentenceText || '').trim();
-            if (!cleanSentence) return null;
-            var cacheKey = 'sentence_iapetus_' + cleanSentence;
-
-            // 1. In-Memory Cache
-            if (window.ttsSentenceCache.has(cacheKey)) {
-                return window.ttsSentenceCache.get(cacheKey);
+            var AudioContextClass = window.AudioContext || window.webkitAudioContext;
+            var audioCtx = new AudioContextClass({ sampleRate: 24000 });
+            if (audioCtx.state === 'suspended') {
+                await audioCtx.resume();
             }
 
-            // 既に同じ文のAPIリクエストが進行中ならそれを待機（先読みと再生の競合防止）
-            if (window.ttsInflightMap.has(cacheKey)) {
-                return await window.ttsInflightMap.get(cacheKey);
-            }
+            var ws = new WebSocket(wsUrl);
+            var activeSources = [];
+            window.activeSpeechState = {
+                blockId: blockId || null,
+                audioEl: null,
+                audioCtx: audioCtx,
+                ws: ws,
+                activeSources: activeSources,
+                isPlaying: true,
+                isPaused: false
+            };
 
-            var promise = (async function() {
-                try {
-                    // 2. IndexedDB Cache (SuaraTeksTTSCacheDB)
-                    var cachedBlob = await getTTSCache(cacheKey);
-                    if (cachedBlob) {
-                        var urlFromDb = URL.createObjectURL(cachedBlob);
-                        window.ttsSentenceCache.set(cacheKey, urlFromDb);
-                        return urlFromDb;
+            return new Promise(function(resolve, reject) {
+                var pcmChunks = [];
+                var nextStartTime = 0;
+                var hasStartedAudio = false;
+                var isTurnComplete = false;
+                var scheduledEndCount = 0;
+                var completedSourceCount = 0;
+
+                function checkAllFinished() {
+                    if (isTurnComplete && completedSourceCount >= scheduledEndCount) {
+                        // 全PCMチャンクを結合してWAV化しIndexedDBへ永続保存
+                        if (pcmChunks.length > 0 && window.ttsPlaybackToken === myToken) {
+                            var totalLen = 0;
+                            pcmChunks.forEach(function(c) { totalLen += c.length; });
+                            var combinedPcm = new Int16Array(totalLen);
+                            var offset = 0;
+                            pcmChunks.forEach(function(c) {
+                                combinedPcm.set(c, offset);
+                                offset += c.length;
+                            });
+                            var wavBlob = pcmToWav(combinedPcm, 24000);
+                            saveTTSCache(cacheKey, wavBlob).then(function() {
+                                var objUrl = URL.createObjectURL(wavBlob);
+                                window.ttsSentenceCache.set(cacheKey, objUrl);
+                            }).catch(function() {});
+                        }
+                        try { ws.close(); } catch (e) {}
+                        try { audioCtx.close(); } catch (e) {}
+                        resolve();
                     }
+                }
 
-                    // 3. Gemini TTS API (gemini-2.5-flash-preview-tts with Iapetus)
-                    var ttsPayload = {
-                        contents: [{ parts: [{ text: cleanSentence }] }],
-                        generationConfig: {
-                            responseModalities: ["AUDIO"],
-                            speechConfig: {
-                                voiceConfig: {
-                                    prebuiltVoiceConfig: { voiceName: "Iapetus" }
+                ws.onopen = function() {
+                    if (window.ttsPlaybackToken !== myToken) {
+                        ws.close();
+                        return;
+                    }
+                    // Live API セットアップ（Iapetusボイス固定・厳格な音読専用システム指示）
+                    var setupMsg = {
+                        setup: {
+                            model: "models/gemini-2.5-flash",
+                            generationConfig: {
+                                responseModalities: ["AUDIO"],
+                                speechConfig: {
+                                    voiceConfig: {
+                                        prebuiltVoiceConfig: { voiceName: "Iapetus" }
+                                    }
                                 }
+                            },
+                            systemInstruction: {
+                                parts: [{
+                                    text: "You are a strict Indonesian text-to-speech reader. Read the user's Indonesian text aloud verbatim with natural native Indonesian pronunciation and intonation. Do NOT translate, do NOT reply, do NOT add greetings, filler, or explanations. Output ONLY the spoken audio of the exact text provided."
+                                }]
                             }
                         }
                     };
+                    ws.send(JSON.stringify(setupMsg));
+                };
 
-                    var resData = await fetchGeminiApi(apiKey, ttsPayload, true);
-                    var part = resData.candidates && resData.candidates[0] && resData.candidates[0].content && resData.candidates[0].content.parts && resData.candidates[0].content.parts[0];
-                    var audioInline = part && part.inlineData;
+                ws.onmessage = async function(event) {
+                    if (window.ttsPlaybackToken !== myToken) return;
+                    try {
+                        var rawText = (event.data instanceof Blob) ? await event.data.text() : event.data;
+                        var msg = JSON.parse(rawText);
 
-                    if (!audioInline || !audioInline.data) {
-                        throw new Error('Gemini TTS (Iapetus) 音声データの生成に失敗しました');
-                    }
-
-                    var mimeType = audioInline.mimeType || 'audio/L16;rate=24000';
-                    var rateMatch = mimeType.match(/rate=(\d+)/);
-                    var sampleRate = rateMatch ? parseInt(rateMatch[1], 10) : 24000;
-
-                    var pcmBuffer = base64ToArrayBuffer(audioInline.data);
-                    var pcm16 = new Int16Array(pcmBuffer);
-                    var wavBlob = pcmToWav(pcm16, sampleRate);
-
-                    await saveTTSCache(cacheKey, wavBlob);
-
-                    var audioUrl = URL.createObjectURL(wavBlob);
-                    window.ttsSentenceCache.set(cacheKey, audioUrl);
-                    return audioUrl;
-                } finally {
-                    window.ttsInflightMap.delete(cacheKey);
-                }
-            })();
-
-            window.ttsInflightMap.set(cacheKey, promise);
-            return await promise;
-        }
-
-        // ---------- 1. バックグラウンド先読み（プリフェッチ） ----------
-        function prefetchBlocksTTS(startIdx, count) {
-            var apiKey = getApiKey();
-            if (!apiKey || !window.transcriptBlocks || window.transcriptBlocks.length === 0) return;
-            var endIdx = Math.min(window.transcriptBlocks.length, startIdx + (count || 2));
-
-            (async function() {
-                for (var i = startIdx; i < endIdx; i++) {
-                    var blk = window.transcriptBlocks[i];
-                    if (!blk || !blk.indonesian) continue;
-                    var sentences = splitIntoTtsSentences(blk.indonesian);
-                    for (var s = 0; s < sentences.length; s++) {
-                        try {
-                            await fetchOrGetCachedSentenceAudioUrl(sentences[s], apiKey);
-                        } catch (e) {
-                            // バックグラウンド先読み時のエラーは静かにスキップ
+                        // セットアップ完了後に読み上げ対象テキストを送信
+                        if (msg.setupComplete) {
+                            var clientContentMsg = {
+                                clientContent: {
+                                    turns: [{
+                                        role: "user",
+                                        parts: [{ text: textToSpeak }]
+                                    }],
+                                    turnComplete: true
+                                }
+                            };
+                            ws.send(JSON.stringify(clientContentMsg));
+                            return;
                         }
+
+                        if (msg.serverContent) {
+                            var modelTurn = msg.serverContent.modelTurn;
+                            if (modelTurn && Array.isArray(modelTurn.parts)) {
+                                for (var i = 0; i < modelTurn.parts.length; i++) {
+                                    var part = modelTurn.parts[i];
+                                    if (part.inlineData && part.inlineData.data) {
+                                        var pcmBuffer = base64ToArrayBuffer(part.inlineData.data);
+                                        var pcm16 = new Int16Array(pcmBuffer);
+                                        pcmChunks.push(pcm16);
+
+                                        // Int16 PCM -> Float32 AudioBuffer 変換して隙間なくスケジュール再生
+                                        var float32 = new Float32Array(pcm16.length);
+                                        for (var s = 0; s < pcm16.length; s++) {
+                                            float32[s] = pcm16[s] / 32768.0;
+                                        }
+
+                                        var audioBuffer = audioCtx.createBuffer(1, float32.length, 24000);
+                                        audioBuffer.getChannelData(0).set(float32);
+
+                                        var source = audioCtx.createBufferSource();
+                                        source.buffer = audioBuffer;
+                                        var rate = window.speechRate || 0.85;
+                                        source.playbackRate.value = rate;
+                                        source.connect(audioCtx.destination);
+
+                                        var now = audioCtx.currentTime;
+                                        if (nextStartTime < now) {
+                                            nextStartTime = now + 0.02;
+                                        }
+                                        source.start(nextStartTime);
+                                        nextStartTime += (audioBuffer.duration / rate);
+
+                                        activeSources.push(source);
+                                        scheduledEndCount++;
+
+                                        if (!hasStartedAudio) {
+                                            hasStartedAudio = true;
+                                            if (blockId) updateBlockToggleUI(blockId, 'playing');
+                                        }
+
+                                        source.onended = function() {
+                                            completedSourceCount++;
+                                            checkAllFinished();
+                                        };
+                                    }
+                                }
+                            }
+
+                            if (msg.serverContent.turnComplete) {
+                                isTurnComplete = true;
+                                checkAllFinished();
+                            }
+                        }
+                    } catch (parseErr) {
+                        console.warn('Live TTS parse error:', parseErr);
                     }
-                }
-            })();
+                };
+
+                ws.onerror = function() {
+                    if (window.ttsPlaybackToken !== myToken) return;
+                    try { audioCtx.close(); } catch (e) {}
+                    reject(new Error('Gemini Live API 音声ストリーミング接続エラーが発生しました'));
+                };
+
+                ws.onclose = function(ev) {
+                    if (window.ttsPlaybackToken !== myToken) return;
+                    if (!isTurnComplete && !hasStartedAudio) {
+                        try { audioCtx.close(); } catch (e) {}
+                        reject(new Error('音声ストリームが切断されました (Code: ' + (ev.code || 'unknown') + ')'));
+                    } else {
+                        isTurnComplete = true;
+                        checkAllFinished();
+                    }
+                };
+            });
         }
 
-        // ---------- GEMINI TTS (Model: gemini-2.5-flash-preview-tts | Voice: Iapetus | Cache: SuaraTeksTTSCacheDB) ----------
+        // ---------- GEMINI TTS (Cache First -> Live API WebSocket Streaming | Voice: Iapetus | Cache: SuaraTeksTTSCacheDB) ----------
         async function speakSentenceGeminiTTS(textToSpeak, blockId) {
             var apiKey = getApiKey();
             if (!apiKey) {
@@ -1950,6 +2033,7 @@
                 return;
             }
 
+            // 再生中・一時停止中のトグル操作
             if (blockId && window.activeSpeechState.blockId === blockId) {
                 if (window.activeSpeechState.audioEl) {
                     if (window.activeSpeechState.audioEl.paused) {
@@ -1963,72 +2047,78 @@
                         updateBlockToggleUI(blockId, 'paused');
                         return;
                     }
+                } else if (window.activeSpeechState.audioCtx) {
+                    if (window.activeSpeechState.isPaused) {
+                        await window.activeSpeechState.audioCtx.resume();
+                        window.activeSpeechState.isPaused = false;
+                        window.activeSpeechState.isPlaying = true;
+                        updateBlockToggleUI(blockId, 'playing');
+                        return;
+                    } else {
+                        await window.activeSpeechState.audioCtx.suspend();
+                        window.activeSpeechState.isPaused = true;
+                        window.activeSpeechState.isPlaying = false;
+                        updateBlockToggleUI(blockId, 'paused');
+                        return;
+                    }
                 }
             }
 
             stopAllSpeech();
             var myToken = window.ttsPlaybackToken;
 
-            // 現在のブロックの次の2ブロックを裏で先読み開始
-            if (blockId) {
-                var cleanId = String(blockId).replace(/^[tg]-/, '');
-                var currentBlockIdx = (window.transcriptBlocks || []).findIndex(function(b) { return b.id === cleanId; });
-                if (currentBlockIdx !== -1) {
-                    prefetchBlocksTTS(currentBlockIdx + 1, 2);
-                }
-            }
-
-            // ピリオド単位で文分割して逐次再生（1文目が届いた瞬間に再生し、裏で2文目以降を生成）
-            var sentences = splitIntoTtsSentences(textToSpeak);
-            if (sentences.length === 0) return;
+            var cleanText = String(textToSpeak || '').trim();
+            if (!cleanText) return;
+            var cacheKey = 'sentence_iapetus_' + cleanText;
 
             if (blockId) updateBlockToggleUI(blockId, 'loading');
 
-            // 2文目以降も同時にバックグラウンドで先読み開始
-            var sentencePromises = sentences.map(function(s) {
-                return fetchOrGetCachedSentenceAudioUrl(s, apiKey);
-            });
-
             try {
-                for (var idx = 0; idx < sentencePromises.length; idx++) {
-                    if (window.ttsPlaybackToken !== myToken) return;
+                // 1. In-Memory Cache または IndexedDB (SuaraTeksTTSCacheDB) にキャッシュがあれば0秒再生
+                var cachedUrl = window.ttsSentenceCache.get(cacheKey) || null;
+                if (!cachedUrl) {
+                    var cachedBlob = await getTTSCache(cacheKey);
+                    if (cachedBlob) {
+                        cachedUrl = URL.createObjectURL(cachedBlob);
+                        window.ttsSentenceCache.set(cacheKey, cachedUrl);
+                    }
+                }
 
-                    var audioUrl = await sentencePromises[idx];
-                    if (window.ttsPlaybackToken !== myToken) return;
-                    if (!audioUrl) continue;
+                if (window.ttsPlaybackToken !== myToken) return;
 
+                if (cachedUrl) {
                     await new Promise(function(resolve, reject) {
-                        var audio = new Audio(audioUrl);
+                        var audio = new Audio(cachedUrl);
                         audio.playbackRate = window.speechRate || 0.85;
 
                         window.activeSpeechState = {
                             blockId: blockId || null,
                             audioEl: audio,
-                            isPlaying: true
+                            audioCtx: null,
+                            ws: null,
+                            isPlaying: true,
+                            isPaused: false
                         };
                         if (blockId) updateBlockToggleUI(blockId, 'playing');
 
-                        audio.onended = function() {
-                            resolve();
-                        };
-
-                        audio.onerror = function() {
-                            reject(new Error('音声の再生中にエラーが発生しました'));
-                        };
-
+                        audio.onended = function() { resolve(); };
+                        audio.onerror = function() { reject(new Error('音声の再生中にエラーが発生しました')); };
                         audio.play().catch(reject);
                     });
+                } else {
+                    // 2. 初回未キャッシュ時は Gemini Multimodal Live API (WebSocket) でリアルタイムストリーミング再生＆WAV保存
+                    await streamGeminiLiveTTS(cleanText, blockId, cacheKey, myToken);
                 }
 
                 if (window.ttsPlaybackToken === myToken) {
                     if (blockId) updateBlockToggleUI(blockId, 'stopped');
-                    window.activeSpeechState = { blockId: null, audioEl: null, isPlaying: false };
+                    window.activeSpeechState = { blockId: null, audioEl: null, audioCtx: null, ws: null, isPlaying: false, isPaused: false };
                 }
             } catch (ttsErr) {
                 if (window.ttsPlaybackToken !== myToken) return;
-                console.warn('Gemini TTS sentence error:', ttsErr);
+                console.warn('Gemini Live TTS sentence error:', ttsErr);
                 if (blockId) updateBlockToggleUI(blockId, 'stopped');
-                window.activeSpeechState = { blockId: null, audioEl: null, isPlaying: false };
+                window.activeSpeechState = { blockId: null, audioEl: null, audioCtx: null, ws: null, isPlaying: false, isPaused: false };
                 showToast('音声生成エラー: ' + translateErrorMessage(ttsErr.message), 'error');
             }
         }
@@ -2609,7 +2699,6 @@
             renderTranscriptContainer();
             renderGrammarContainer();
             renderVocabContainer();
-            prefetchBlocksTTS(0, 2);
 
             var mergedDataObj = {
                 id: window.currentLoadedSessionId,
@@ -2648,7 +2737,6 @@
                 renderTranscriptContainer();
                 renderGrammarContainer();
                 renderVocabContainer();
-                prefetchBlocksTTS(0, 2);
                 var history = await dbGetAllSessions();
                 renderHistoryList(history);
                 showToast('「' + found.fileName + '」を切り替え読み込みました', 'info');
@@ -2722,7 +2810,6 @@
                 renderTranscriptContainer();
                 renderGrammarContainer();
                 renderVocabContainer();
-                prefetchBlocksTTS(0, 2);
             }
             showToast(successCount + ' 件のJSONをインポートしました！', 'info');
             event.target.value = '';
