@@ -314,7 +314,7 @@
 
     <script>
         const DB_NAME = 'SuaraTeksIDProDB';
-        const DB_VERSION = 2; // アップグレードで永続WAVキャッシュ用ストアを追加
+        const DB_VERSION = 3; // 既存DBに確実に音声キャッシュストアを作成させるためバージョンを更新
         const STORE_NAME = 'sessions';
         const AUDIO_CACHE_STORE = 'liveAudioCache';
 
@@ -345,12 +345,19 @@
         async function dbGetAudioCache(cacheKey) {
             try {
                 var db = await openIndexedDB();
+                if (!db.objectStoreNames.contains(AUDIO_CACHE_STORE)) {
+                    return null;
+                }
                 return new Promise((resolve) => {
-                    var tx = db.transaction(AUDIO_CACHE_STORE, 'readonly');
-                    var store = tx.objectStore(AUDIO_CACHE_STORE);
-                    var req = store.get(cacheKey);
-                    req.onsuccess = () => resolve(req.result ? req.result.wavBlob : null);
-                    req.onerror = () => resolve(null);
+                    try {
+                        var tx = db.transaction(AUDIO_CACHE_STORE, 'readonly');
+                        var store = tx.objectStore(AUDIO_CACHE_STORE);
+                        var req = store.get(cacheKey);
+                        req.onsuccess = () => resolve(req.result ? req.result.wavBlob : null);
+                        req.onerror = () => resolve(null);
+                    } catch (txErr) {
+                        resolve(null);
+                    }
                 });
             } catch (e) {
                 return null;
@@ -360,16 +367,23 @@
         async function dbSaveAudioCache(cacheKey, wavBlob) {
             try {
                 var db = await openIndexedDB();
+                if (!db.objectStoreNames.contains(AUDIO_CACHE_STORE)) {
+                    return false;
+                }
                 return new Promise((resolve) => {
-                    var tx = db.transaction(AUDIO_CACHE_STORE, 'readwrite');
-                    var store = tx.objectStore(AUDIO_CACHE_STORE);
-                    var req = store.put({
-                        cacheKey: cacheKey,
-                        wavBlob: wavBlob,
-                        timestamp: Date.now()
-                    });
-                    req.onsuccess = () => resolve(true);
-                    req.onerror = () => resolve(false);
+                    try {
+                        var tx = db.transaction(AUDIO_CACHE_STORE, 'readwrite');
+                        var store = tx.objectStore(AUDIO_CACHE_STORE);
+                        var req = store.put({
+                            cacheKey: cacheKey,
+                            wavBlob: wavBlob,
+                            timestamp: Date.now()
+                        });
+                        req.onsuccess = () => resolve(true);
+                        req.onerror = () => resolve(false);
+                    } catch (txErr) {
+                        resolve(false);
+                    }
                 });
             } catch (e) {
                 return false;
