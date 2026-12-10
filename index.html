@@ -659,7 +659,8 @@
                 if (isWord) {
                     clean = clean.replace(/^[.,!?;:"'()\[\]{}«»„“]+|[.,!?;:"'()\[\]{}«»„“]+$/g, '');
                 }
-                return (isWord ? 'w:' : 's:') + clean.toLowerCase();
+                // v2 prefix invalidates old cached audio that contained spoken intros or trailing noise
+                return (isWord ? 'v2_w:' : 'v2_s:') + clean.toLowerCase();
             }
 
             cleanTextForSpeech(text, isWord) {
@@ -707,7 +708,7 @@
                                 },
                                 systemInstruction: {
                                     parts: [{
-                                        text: "STRICT TTS MODE: Output ONLY the spoken audio of the exact Indonesian text enclosed in quotes. NEVER say greetings, acknowledgments (like 'Baik', 'Tentu', 'Oke'), fillers, or explanations. Start speaking the first word immediately and stop immediately after the last word."
+                                        text: "You are a non-conversational TTS synthesizer. Read aloud ONLY the exact Indonesian words provided in the user prompt. Do NOT say 'Baik', 'Tentu', 'Oke', 'Ini adalah', or any greeting/intro/outro. Begin pronouncing the first Indonesian word immediately."
                                     }]
                                 }
                             }
@@ -835,8 +836,115 @@
                     for (var i = 0; i < serverContent.modelTurn.parts.length; i++) {
                         var part = serverContent.modelTurn.parts[i];
                         if (part.inlineData && part.inlineData.data) {
-                            this.enqueuePcmChunk(part.inlineData.data, state);
+                            this.collectPcmChunk(part.inlineData.data, state);
                         }
+                    }
+                }
+
+                if (serverContent.turnComplete) {
+                    state.isTurnComplete = true;
+                    this.finalizeAndPlayCleanBuffer(state);
+                }
+            }
+
+            /**
+             * Collects Base64 PCM chunks with strict 16-bit byte-alignment protection
+             * so that 1st playback uses the exact same clean AudioBuffer pipeline as 2nd playback.
+             */
+            collectPcmChunk(base64Data, state) {
+                if (state.requestId !== this.currentRequestId) return;
+
+                var rawBytes = new Uint8Array(base64ToArrayBuffer(base64Data));
+                if (rawBytes.length === 0) return;
+
+                var combinedBytes;
+                if (state.leftoverByte !== null) {
+                    combinedBytes = new Uint8Array(rawBytes.length + 1);
+                    combinedBytes[0] = state.leftoverByte;
+                    combinedBytes.set(rawBytes, 1);
+                    state.leftoverByte = null;
+                } else {
+                    combinedBytes = rawBytes;
+                }
+
+                var usableByteLength = combinedBytes.length & ~1;
+                if (combinedBytes.length % 2 === 1) {
+                    state.leftoverByte = combinedBytes[combinedBytes.length - 1];
+                }
+                if (usableByteLength === 0) return;
+
+                var sampleCount = usableByteLength / 2;
+                var pcm16 = new Int16Array(sampleCount);
+                var dataView = new DataView(combinedBytes.buffer, combinedBytes.byteOffset, usableByteLength);
+
+                for (var i = 0; i < sampleCount; i++) {
+                    pcm16[i] = dataView.getInt16(i * 2, true);
+                }
+
+                state.pcmChunks.push(pcm16);
+            }
+
+            /**
+             * Merges all PCM chunks, trims trailing codec static/hiss, applies smooth
+             * cosine fade-in/fade-out, caches to L1/L2, and plays via AudioBufferSourceNode.
+             */
+            async finalizeAndPlayCleanBuffer(state) {
+                if (state.requestId !== this.currentRequestId) return;
+
+                if (!state.pcmChunks || state.pcmChunks.length === 0) {
+                    this.stopPlayback();
+                    return;
+                }
+
+                var totalSamples = 0;
+                state.pcmChunks.forEach(c => totalSamples += c.length);
+                var mergedPcm16 = new Int16Array(totalSamples);
+                var offset = 0;
+                state.pcmChunks.forEach(c => {
+                    mergedPcm16.set(c, offset);
+                    offset += c.length;
+                });
+
+                var sampleRate = 24000;
+
+                // Trim trailing low-amplitude hiss/static sent right before turnComplete
+                var noiseThresholdInt16 = 180; // ~ -45 dBFS
+                var endIdx = mergedPcm16.length - 1;
+                while (endIdx > 480 && Math.abs(mergedPcm16[endIdx]) < noiseThresholdInt16) {
+                    endIdx--;
+                }
+                var trimmedLength = Math.min(mergedPcm16.length, endIdx + 360); // keep 15ms natural tail
+                var cleanPcm16 = mergedPcm16.subarray(0, trimmedLength);
+
+                // Apply 15ms fade-in and 40ms cosine fade-out to prevent any click or trailing hiss
+                var fadeInLen = Math.min(Math.floor(sampleRate * 0.015), cleanPcm16.length);
+                for (var i = 0; i < fadeInLen; i++) {
+                    var inGain = 0.5 * (1.0 - Math.cos(Math.PI * (i / fadeInLen)));
+                    cleanPcm16[i] = Math.round(cleanPcm16[i] * inGain);
+                }
+
+                var fadeOutLen = Math.min(Math.floor(sampleRate * 0.040), cleanPcm16.length);
+                var fadeOutStart = cleanPcm16.length - fadeOutLen;
+                for (var j = 0; j < fadeOutLen; j++) {
+                    var outGain = 0.5 * (1.0 + Math.cos(Math.PI * (j / fadeOutLen)));
+                    cleanPcm16[fadeOutStart + j] = Math.round(cleanPcm16[fadeOutStart + j] * outGain);
+                }
+
+                // Build clean AudioBuffer and play immediately using the exact same engine as 2nd playback
+                var ctx = this.ensureAudioContext();
+                var fullBuffer = ctx.createBuffer(1, cleanPcm16.length, sampleRate);
+                var channelData = fullBuffer.getChannelData(0);
+                for (var k = 0; k < cleanPcm16.length; k++) {
+                    channelData[k] = cleanPcm16[k] / 32768.0;
+                }
+
+                this.memoryBufferCache.set(state.cacheKey, fullBuffer);
+                this.playAudioBufferDirect(fullBuffer, state.requestId);
+
+                // Persist trimmed & faded WAV to IndexedDB in background
+                var wavBlob = pcmToWav(cleanPcm16, sampleRate);
+                dbPutTtsCache(state.cacheKey, wavBlob, state.isWord);
+            }
                     }
                 }
 
@@ -1267,13 +1375,7 @@
                         cacheKey: cacheKey,
                         isWord: isWord,
                         pcmChunks: [],
-                        ringSamples: [],
-                        readPos: 0,
                         leftoverByte: null,
-                        fadeInProgress: 0,
-                        wasUnderrun: false,
-                        lastOutputSample: 0,
-                        hasStartedPlaying: false,
                         isTurnComplete: false
                     };
 
@@ -1281,7 +1383,7 @@
                         clientContent: {
                             turns: [{
                                 role: "user",
-                                parts: [{ text: 'Read aloud verbatim in Indonesian without any introductory words or comments: "' + speechText + '"' }]
+                                parts: [{ text: 'Pronounce only this Indonesian text verbatim (no intro, no greeting): "' + speechText + '"' }]
                             }],
                             turnComplete: true
                         }
@@ -1350,7 +1452,7 @@
                         },
                         systemInstruction: {
                             parts: [{
-                                text: "STRICT TTS MODE: Output ONLY the spoken audio of the exact Indonesian text enclosed in quotes. NEVER say greetings, acknowledgments (like 'Baik', 'Tentu', 'Oke'), fillers, or explanations. Start speaking the first word immediately and stop immediately after the last word."
+                                text: "You are a non-conversational TTS synthesizer. Read aloud ONLY the exact Indonesian words provided in the user prompt. Do NOT say 'Baik', 'Tentu', 'Oke', 'Ini adalah', or any greeting/intro/outro. Begin pronouncing the first Indonesian word immediately."
                             }]
                         }
                     }
