@@ -835,8 +835,9 @@
             }
 
             /**
-             * Single continuous Web Audio stream player with linear-interpolated playbackRate.
-             * Eliminates all multi-node boundary clicks, pops, and resampling jitter on 1st playback.
+             * Single continuous Web Audio stream player with Cubic Hermite interpolation
+             * and BiquadFilter chain (85Hz Highpass + 10.5kHz Lowpass) to remove DC offset,
+             * high-frequency hiss, and resampling aliasing on 1st playback.
              */
             startContinuousStreamNode(state) {
                 if (this.streamNode) return;
@@ -847,6 +848,18 @@
 
                 // 2048 buffer size gives rock-solid glitch-free continuity
                 var scriptNode = ctx.createScriptProcessor(2048, 0, 1);
+
+                // Studio vocal filter chain: removes DC offset/low rumble (<85Hz) and hiss (>10.5kHz)
+                var highpass = ctx.createBiquadFilter();
+                highpass.type = 'highpass';
+                highpass.frequency.value = 85;
+                highpass.Q.value = 0.707;
+
+                var lowpass = ctx.createBiquadFilter();
+                lowpass.type = 'lowpass';
+                lowpass.frequency.value = 10500;
+                lowpass.Q.value = 0.707;
+
                 var self = this;
 
                 scriptNode.onaudioprocess = function(audioProcessingEvent) {
@@ -868,6 +881,7 @@
                         }
                         if (available > 0) {
                             state.hasStartedPlaying = true;
+                            state.fadeInProgress = 0;
                             if (self.activeUi.type === 'block' && self.activeUi.blockId) {
                                 updateBlockToggleUI(self.activeUi.blockId, 'playing');
                             }
@@ -883,35 +897,55 @@
                     var readPos = state.readPos;
 
                     for (var i = 0; i < outLen; i++) {
-                        var idx0 = Math.floor(readPos);
-                        var idx1 = idx0 + 1;
+                        var idx1 = Math.floor(readPos);
 
-                        if (idx0 < available) {
-                            var frac = readPos - idx0;
-                            var s0 = state.ringSamples[idx0];
-                            var s1 = (idx1 < available) ? state.ringSamples[idx1] : s0;
-                            // Linear interpolation for crystal-clear pitch/speed playback
-                            var sampleVal = s0 + (s1 - s0) * frac;
-
-                            // Gentle 5ms fade-in on very first samples to prevent initial pop
-                            if (state.totalPlayedOut < 120) {
-                                sampleVal *= (state.totalPlayedOut / 120);
+                        if (idx1 < available) {
+                            // If recovering from a network buffer underrun, trigger a smooth 5ms fade-in
+                            if (state.wasUnderrun) {
+                                state.wasUnderrun = false;
+                                state.fadeInProgress = 0;
                             }
-                            state.totalPlayedOut++;
+
+                            var t = readPos - idx1;
+                            var idx0 = idx1 > 0 ? idx1 - 1 : idx1;
+                            var idx2 = (idx1 + 1 < available) ? idx1 + 1 : idx1;
+                            var idx3 = (idx1 + 2 < available) ? idx1 + 2 : idx2;
+
+                            var y0 = state.ringSamples[idx0];
+                            var y1 = state.ringSamples[idx1];
+                            var y2 = state.ringSamples[idx2];
+                            var y3 = state.ringSamples[idx3];
+
+                            // Cubic Hermite (Catmull-Rom) interpolation for artifact-free speed scaling
+                            var c0 = y1;
+                            var c1 = 0.5 * (y2 - y0);
+                            var c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+                            var c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+                            var sampleVal = ((c3 * t + c2) * t + c1) * t + c0;
+
+                            // Gentle 5ms fade-in (120 samples) on initial start and underrun recovery
+                            if (state.fadeInProgress < 120) {
+                                sampleVal *= (state.fadeInProgress / 120);
+                                state.fadeInProgress++;
+                            }
+
                             state.lastOutputSample = sampleVal;
                             output[i] = sampleVal;
                             readPos += step;
                         } else {
                             // Underrun or end of stream: decay smoothly to 0 so there is zero click
-                            state.lastOutputSample *= 0.92;
+                            if (!state.isTurnComplete) {
+                                state.wasUnderrun = true;
+                            }
+                            state.lastOutputSample *= 0.90;
                             output[i] = state.lastOutputSample;
                         }
                     }
 
                     state.readPos = readPos;
 
-                    // Compact consumed samples from front of ring buffer periodically
-                    var consumed = Math.floor(state.readPos);
+                    // Compact consumed samples from front of ring buffer periodically (keep 2 samples for cubic lookbehind)
+                    var consumed = Math.floor(state.readPos) - 2;
                     if (consumed > 4096) {
                         state.ringSamples.splice(0, consumed);
                         state.readPos -= consumed;
@@ -927,10 +961,16 @@
                     }
                 };
 
-                scriptNode.connect(ctx.destination);
+                scriptNode.connect(highpass);
+                highpass.connect(lowpass);
+                lowpass.connect(ctx.destination);
                 this.streamNode = scriptNode;
             }
 
+            /**
+             * Decodes incoming Base64 PCM safely with odd-byte alignment protection
+             * and pushes normalized float samples into the continuous ring buffer.
+             */
             enqueuePcmChunk(base64Data, state) {
                 if (state.requestId !== this.currentRequestId) return;
 
@@ -970,144 +1010,6 @@
                 if (!this.streamNode) {
                     this.startContinuousStreamNode(state);
                 }
-            }
-
-            /**
-             * Decodes incoming Base64 PCM safely with odd-byte alignment protection,
-             * accumulates into a jitter-free buffer (min ~120ms), applies micro-crossfade/edge smoothing
-             * to eliminate click/pop artifacts, and schedules gapless playback on Web Audio API.
-             */
-            enqueuePcmChunk(base64Data, state) {
-                if (state.requestId !== this.currentRequestId) return;
-
-                var rawBytes = new Uint8Array(base64ToArrayBuffer(base64Data));
-                if (rawBytes.length === 0) return;
-
-                // 1. Byte Alignment Protection: Prepend leftover single byte from previous chunk if any
-                var combinedBytes;
-                if (state.leftoverByte !== null) {
-                    combinedBytes = new Uint8Array(rawBytes.length + 1);
-                    combinedBytes[0] = state.leftoverByte;
-                    combinedBytes.set(rawBytes, 1);
-                    state.leftoverByte = null;
-                } else {
-                    combinedBytes = rawBytes;
-                }
-
-                // If total length is odd, hold the trailing 1 byte for the next chunk
-                var usableByteLength = combinedBytes.length & ~1;
-                if (combinedBytes.length % 2 === 1) {
-                    state.leftoverByte = combinedBytes[combinedBytes.length - 1];
-                }
-                if (usableByteLength === 0) return;
-
-                // Safely construct Int16Array using DataView (little-endian PCM16) to guarantee zero alignment errors
-                var sampleCount = usableByteLength / 2;
-                var pcm16 = new Int16Array(sampleCount);
-                var dataView = new DataView(combinedBytes.buffer, combinedBytes.byteOffset, usableByteLength);
-                for (var i = 0; i < sampleCount; i++) {
-                    pcm16[i] = dataView.getInt16(i * 2, true);
-                }
-
-                // Store raw Int16 samples for final L1/L2 WAV cache
-                state.pcmChunks.push(pcm16);
-
-                // Accumulate into streaming playback staging queue
-                state.pendingQueue.push(pcm16);
-                state.pendingSamples += pcm16.length;
-
-                // Wait for ~120ms (2880 samples @ 24kHz) jitter buffer before flushing so chunks connect smoothly
-                var minBatchSamples = state.hasStartedPlaying ? 1920 : 2880;
-                if (state.pendingSamples >= minBatchSamples) {
-                    this.flushPendingPcmBuffer(state, false);
-                }
-            }
-
-            flushPendingPcmBuffer(state, isFinalFlush) {
-                if (state.requestId !== this.currentRequestId) return;
-                if (state.pendingSamples === 0) return;
-
-                var ctx = this.ensureAudioContext();
-                var sampleRate = 24000;
-
-                // Merge staged chunks into one contiguous Int16Array
-                var merged = new Int16Array(state.pendingSamples);
-                var offset = 0;
-                for (var c = 0; c < state.pendingQueue.length; c++) {
-                    merged.set(state.pendingQueue[c], offset);
-                    offset += state.pendingQueue[c].length;
-                }
-                state.pendingQueue = [];
-                state.pendingSamples = 0;
-
-                if (!state.hasStartedPlaying) {
-                    state.hasStartedPlaying = true;
-                    if (this.activeUi.type === 'block' && this.activeUi.blockId) {
-                        updateBlockToggleUI(this.activeUi.blockId, 'playing');
-                    }
-                    if (this.activeUi.wordEl) {
-                        this.activeUi.wordEl.classList.remove('word-loading');
-                        this.activeUi.wordEl.classList.add('word-playing');
-                    }
-                }
-
-                var audioBuffer = ctx.createBuffer(1, merged.length, sampleRate);
-                var channelData = audioBuffer.getChannelData(0);
-
-                // Convert Int16 -> Float32 and apply 3ms micro-ramp (72 samples @ 24kHz) at boundaries
-                // to prevent waveform discontinuity clicks/pops between scheduled buffer nodes
-                var rampSamples = Math.min(72, Math.floor(merged.length / 4));
-                for (var i = 0; i < merged.length; i++) {
-                    var sampleFloat = merged[i] / 32768.0;
-
-                    if (rampSamples > 0) {
-                        if (i < rampSamples) {
-                            // Smooth transition from previous chunk's last sample (or 0 on first chunk)
-                            var tIn = i / rampSamples;
-                            sampleFloat = state.lastSampleFloat * (1 - tIn) + sampleFloat * tIn;
-                        } else if (isFinalFlush && i >= merged.length - rampSamples) {
-                            // Smooth fade-out at the very end of the utterance
-                            var tOut = (merged.length - 1 - i) / rampSamples;
-                            sampleFloat = sampleFloat * Math.max(0, tOut);
-                        }
-                    }
-
-                    channelData[i] = sampleFloat;
-                }
-
-                if (merged.length > 0) {
-                    state.lastSampleFloat = channelData[merged.length - 1];
-                }
-
-                var source = ctx.createBufferSource();
-                source.buffer = audioBuffer;
-                var rate = window.speechRate || 0.85;
-                source.playbackRate.value = rate;
-                source.connect(ctx.destination);
-
-                var now = ctx.currentTime;
-                // Add slight 45ms lookahead cushion on initial playback start so network jitter won't starve audio
-                if (this.nextPlayTime <= now) {
-                    this.nextPlayTime = now + 0.045;
-                }
-
-                var startTime = this.nextPlayTime;
-                source.start(startTime);
-
-                // Exact sample-accurate duration calculation accounting for playbackRate
-                var exactDuration = (merged.length / sampleRate) / rate;
-                this.nextPlayTime = startTime + exactDuration;
-
-                this.activeSources.push(source);
-
-                source.onended = () => {
-                    var idx = this.activeSources.indexOf(source);
-                    if (idx > -1) this.activeSources.splice(idx, 1);
-
-                    if (state.requestId === this.currentRequestId && state.isTurnComplete && this.activeSources.length === 0) {
-                        this.stopPlayback();
-                    }
-                };
             }
 
             async finalizeAndCacheStream(state) {
@@ -1315,7 +1217,8 @@
                         ringSamples: [],
                         readPos: 0,
                         leftoverByte: null,
-                        totalPlayedOut: 0,
+                        fadeInProgress: 0,
+                        wasUnderrun: false,
                         lastOutputSample: 0,
                         hasStartedPlaying: false,
                         isTurnComplete: false
