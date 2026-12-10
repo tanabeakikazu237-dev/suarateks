@@ -140,7 +140,7 @@
                 <div class="space-y-1 bg-slate-50 dark:bg-slate-900/60 p-1.5 rounded-lg border border-slate-200/60 dark:border-slate-700/60">
                     <div class="flex items-center justify-between text-[10px] font-bold text-slate-600 dark:text-slate-300">
                         <span><i class="fa-solid fa-bolt text-amber-500 mr-1"></i>ストリーミングTTS</span>
-                        <span class="text-emerald-600 font-extrabold">Live API (Puck)</span>
+                        <span id="liveRotationStatusLabel" class="text-emerald-600 font-extrabold">Live (5回ごと更新)</span>
                     </div>
                     <div class="flex items-center justify-between text-[9px] text-slate-400">
                         <span id="ttsCacheCountLabel">永続WAVキャッシュ: 計算中...</span>
@@ -149,7 +149,7 @@
                 </div>
             </div>
 
-            <!-- Whisper JSON Analysis Card (Audio file upload removed per request) -->
+            <!-- Whisper JSON Analysis Card -->
             <div id="playerCard" class="bg-white dark:bg-slate-800 p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm space-y-2 shrink-0">
                 <h3 class="font-extrabold text-xs text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
                     <i class="fa-solid fa-file-code text-red-600"></i> テキスト解析
@@ -347,7 +347,10 @@
         const STORE_NAME = 'sessions';
         const TTS_STORE_NAME = 'tts_audio_cache';
 
-        // Live API candidate models ordered from newest to fallback (avoids Code 1008 model mismatch)
+        // Liveセッションの自動ローテーション上限（N回ごとに新しいセッションへ更新）
+        const MAX_SESSION_TURNS = 5;
+
+        // Live API candidate models ordered from newest to fallback
         const LIVE_MODEL_CANDIDATES = [
             "models/gemini-2.5-flash-native-audio-preview-12-2025",
             "models/gemini-live-2.5-flash-preview",
@@ -548,13 +551,21 @@
 
         // ---------- Gemini Multimodal Live API + Web Audio API Streaming TTS Engine ----------
         class GeminiLiveStreamingTTS {
-            constructor() {
+            constructor(maxSessionTurns) {
+                this.maxSessionTurns = typeof maxSessionTurns === 'number' && maxSessionTurns > 0
+                    ? maxSessionTurns
+                    : MAX_SESSION_TURNS;
+
                 this.ws = null;
                 this.isSetupComplete = false;
                 this.setupPromise = null;
                 this.idleTimer = null;
                 this.IDLE_TIMEOUT_MS = 60000;
                 this.preferredModel = null;
+
+                // セッションローテーション用カウンタ・フラグ
+                this.sessionTurnCount = 0;
+                this.rotationPendingAfterPlayback = false;
 
                 this.audioCtx = null;
                 this.memoryBufferCache = new Map(); // L1 Cache: cacheKey -> AudioBuffer
@@ -569,6 +580,14 @@
                     blockId: null,
                     wordEl: null
                 };
+            }
+
+            setMaxSessionTurns(n) {
+                var parsed = parseInt(n, 10);
+                if (!isNaN(parsed) && parsed >= 1) {
+                    this.maxSessionTurns = parsed;
+                    updateLiveRotationStatusUI();
+                }
             }
 
             ensureAudioContext() {
@@ -589,7 +608,7 @@
 
                 if (status === 'connected') {
                     dot.className = 'w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse';
-                    label.textContent = 'Live Ready';
+                    label.textContent = 'Live (' + this.sessionTurnCount + '/' + this.maxSessionTurns + ')';
                 } else if (status === 'connecting') {
                     dot.className = 'w-1.5 h-1.5 rounded-full bg-amber-500 animate-ping';
                     label.textContent = 'Connecting...';
@@ -614,7 +633,17 @@
                 }
                 this.isSetupComplete = false;
                 this.setupPromise = null;
+                this.sessionTurnCount = 0;
+                this.rotationPendingAfterPlayback = false;
                 this.updateWsBadge('disconnected');
+            }
+
+            // 再生終了時、ローテーション予約が入っていれば安全にセッションを更新する
+            checkDeferredRotation() {
+                if (this.rotationPendingAfterPlayback && this.activeSources.length === 0 && !this.currentStreamState) {
+                    this.rotationPendingAfterPlayback = false;
+                    this.closeWebSocket();
+                }
             }
 
             stopPlayback() {
@@ -634,6 +663,8 @@
                     this.activeUi.wordEl.classList.remove('word-loading', 'word-playing');
                 }
                 this.activeUi = { type: null, blockId: null, wordEl: null };
+
+                this.checkDeferredRotation();
             }
 
             normalizeCacheKey(text, isWord) {
@@ -711,6 +742,8 @@
                                 this.preferredModel = modelName;
                                 this.isSetupComplete = true;
                                 this.setupPromise = null;
+                                this.sessionTurnCount = 0;
+                                this.rotationPendingAfterPlayback = false;
                                 this.updateWsBadge('connected');
                                 this.resetIdleTimer();
 
@@ -732,6 +765,8 @@
                                     this.ws = null;
                                     this.isSetupComplete = false;
                                     this.setupPromise = null;
+                                    this.sessionTurnCount = 0;
+                                    this.rotationPendingAfterPlayback = false;
                                     this.updateWsBadge('disconnected');
                                 };
 
@@ -754,11 +789,6 @@
                             settled = true;
                             clearTimeout(timeoutId);
                             var reasonText = ev.reason ? String(ev.reason) : '理由なし';
-                            console.warn('[LiveTTS] WebSocket closed before setupComplete', {
-                                model: modelName,
-                                code: ev.code,
-                                reason: reasonText
-                            });
                             reject(new Error('Live API接続が切断されました (Model: ' + modelName + ', Code: ' + ev.code + ', Reason: ' + reasonText + ')'));
                         }
                     };
@@ -766,12 +796,16 @@
             }
 
             async connectLiveSession(apiKey) {
+                // 上限回数に達している場合は、新規接続前に既存セッションを確実にクローズしてローテーション
+                if (this.ws && this.sessionTurnCount >= this.maxSessionTurns) {
+                    this.closeWebSocket();
+                }
+
                 if (this.ws && this.ws.readyState === WebSocket.OPEN && this.isSetupComplete) {
                     this.resetIdleTimer();
                     return;
                 }
 
-                // If previous socket is closing/closed or setup failed, reset cleanly before connecting
                 if (this.ws && this.ws.readyState !== WebSocket.OPEN) {
                     this.closeWebSocket();
                 }
@@ -885,6 +919,9 @@
 
             async finalizeAndCacheStream(state) {
                 if (!state.pcmChunks || state.pcmChunks.length === 0) {
+                    if (state.requestId === this.currentRequestId) {
+                        this.currentStreamState = null;
+                    }
                     if (this.activeSources.length === 0) this.stopPlayback();
                     return;
                 }
@@ -908,6 +945,11 @@
 
                 var wavBlob = pcmToWav(mergedPcm16, 24000);
                 await dbPutTtsCache(state.cacheKey, wavBlob, state.isWord);
+
+                if (state.requestId === this.currentRequestId) {
+                    this.currentStreamState = null;
+                    this.checkDeferredRotation();
+                }
             }
 
             playAudioBufferDirect(audioBuffer, reqId) {
@@ -1034,14 +1076,14 @@
                     wordEl: wordEl
                 };
 
-                // L1 Memory AudioBuffer Cache (0ms)
+                // L1 Memory AudioBuffer Cache (0ms / API課金なし)
                 if (this.memoryBufferCache.has(cacheKey)) {
                     var cachedBuf = this.memoryBufferCache.get(cacheKey);
                     this.playAudioBufferDirect(cachedBuf, reqId);
                     return;
                 }
 
-                // L2 IndexedDB Persistent WAV Cache
+                // L2 IndexedDB Persistent WAV Cache (API課金なし)
                 var dbRecord = await dbGetTtsCache(cacheKey);
                 if (reqId !== this.currentRequestId) return;
 
@@ -1058,7 +1100,7 @@
                     } catch (decodeErr) {}
                 }
 
-                // L3 Gemini Multimodal Live API Real-Time Streaming
+                // L3 Gemini Multimodal Live API Real-Time Streaming（未キャッシュ時のみ）
                 var apiKey = getApiKey();
                 if (!apiKey) {
                     this.stopPlayback();
@@ -1096,6 +1138,15 @@
                     };
 
                     this.ws.send(JSON.stringify(clientContentMsg));
+
+                    // このセッションでの送信回数をインクリメント
+                    this.sessionTurnCount++;
+                    this.updateWsBadge('connected');
+
+                    // N回（MAX_SESSION_TURNS）に達したら、再生完了後に次セッションへローテーション予約
+                    if (this.sessionTurnCount >= this.maxSessionTurns) {
+                        this.rotationPendingAfterPlayback = true;
+                    }
                 } catch (err) {
                     console.warn('[LiveTTS] Live WebSocket unavailable, trying REST TTS fallback:', err);
                     if (reqId === this.currentRequestId) {
@@ -1120,7 +1171,14 @@
             }
         }
 
-        window.liveTtsEngine = new GeminiLiveStreamingTTS();
+        window.liveTtsEngine = new GeminiLiveStreamingTTS(MAX_SESSION_TURNS);
+
+        function updateLiveRotationStatusUI() {
+            var el = document.getElementById('liveRotationStatusLabel');
+            if (el && window.liveTtsEngine) {
+                el.textContent = 'Live (' + window.liveTtsEngine.maxSessionTurns + '回ごと更新)';
+            }
+        }
 
         // ---------- Detailed Error Diagnostics & Live API Setup Stabilization ----------
         (function enhanceLiveTtsDiagnostics() {
@@ -1246,6 +1304,8 @@
                                 self.preferredVoiceConfig = includeVoiceConfig;
                                 self.isSetupComplete = true;
                                 self.setupPromise = null;
+                                self.sessionTurnCount = 0;
+                                self.rotationPendingAfterPlayback = false;
                                 self.updateWsBadge('connected');
                                 self.resetIdleTimer();
 
@@ -1295,6 +1355,8 @@
                                     self.ws = null;
                                     self.isSetupComplete = false;
                                     self.setupPromise = null;
+                                    self.sessionTurnCount = 0;
+                                    self.rotationPendingAfterPlayback = false;
                                     self.updateWsBadge('disconnected');
                                 };
 
@@ -1350,7 +1412,6 @@
                     try {
                         await self.tryConnectWithModelConfig(apiKey, modelName, true);
                     } catch (errWithVoice) {
-                        // If rejected on setup, also test without speechConfig to isolate voiceConfig vs model/auth/quota
                         try {
                             await self.tryConnectWithModelConfig(apiKey, modelName, false);
                         } catch (errWithoutVoice) {
@@ -1361,6 +1422,10 @@
             };
 
             engine.connectLiveSession = async function(apiKey) {
+                if (this.ws && this.sessionTurnCount >= this.maxSessionTurns) {
+                    this.closeWebSocket();
+                }
+
                 if (this.ws && this.ws.readyState === WebSocket.OPEN && this.isSetupComplete) {
                     this.resetIdleTimer();
                     return;
@@ -2871,6 +2936,7 @@
         document.addEventListener('DOMContentLoaded', function() {
             setFontSize(20);
             setSpeechRate(0.85);
+            updateLiveRotationStatusUI();
             loadHistoryFromStorage();
             updateTtsCacheCountUI();
         });
