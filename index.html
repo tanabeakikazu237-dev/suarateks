@@ -561,6 +561,7 @@
 
                 this.activeSources = [];
                 this.streamNode = null;
+                this.streamGainNode = null;
                 this.currentRequestId = 0;
                 this.currentStreamState = null;
 
@@ -620,6 +621,16 @@
             stopPlayback() {
                 this.currentRequestId++;
                 this.currentStreamState = null;
+
+                if (this.streamGainNode && this.audioCtx) {
+                    try {
+                        var now = this.audioCtx.currentTime;
+                        this.streamGainNode.gain.cancelScheduledValues(now);
+                        this.streamGainNode.gain.setValueAtTime(0, now);
+                        this.streamGainNode.disconnect();
+                    } catch (e) {}
+                    this.streamGainNode = null;
+                }
 
                 if (this.streamNode) {
                     try {
@@ -831,14 +842,49 @@
 
                 if (serverContent.turnComplete) {
                     state.isTurnComplete = true;
+                    this.trimTrailingNoiseFromStream(state);
                     this.finalizeAndCacheStream(state);
                 }
             }
 
             /**
-             * Single continuous Web Audio stream player with Cubic Hermite interpolation
-             * and BiquadFilter chain (85Hz Highpass + 10.5kHz Lowpass) to remove DC offset,
-             * high-frequency hiss, and resampling aliasing on 1st playback.
+             * Strips trailing low-level mic/codec hiss sent by Live API right before turnComplete
+             * and applies a smooth 35ms (840 samples @ 24kHz) fade-out to the true speech ending.
+             */
+            trimTrailingNoiseFromStream(state) {
+                var samples = state.ringSamples;
+                if (!samples || samples.length === 0) return;
+
+                // Noise floor threshold (~ -46 dBFS): removes trailing static/breath hiss
+                var noiseThreshold = 0.005;
+                var minKeepIndex = Math.floor(state.readPos) + 240;
+                var endIdx = samples.length - 1;
+
+                while (endIdx > minKeepIndex && Math.abs(samples[endIdx]) < noiseThreshold) {
+                    endIdx--;
+                }
+
+                // Keep a tiny 15ms natural tail after the last voiced sample, discard the rest
+                var cutLength = Math.min(samples.length, endIdx + 360);
+                if (cutLength > Math.floor(state.readPos) && cutLength < samples.length) {
+                    samples.length = cutLength;
+                }
+
+                // Apply smooth 35ms (840 samples) cosine fade-out directly onto the end of ringSamples
+                var fadeLen = Math.min(840, samples.length - Math.floor(state.readPos));
+                if (fadeLen > 0) {
+                    var startFade = samples.length - fadeLen;
+                    for (var i = 0; i < fadeLen; i++) {
+                        var ratio = i / fadeLen;
+                        var gain = 0.5 * (1.0 + Math.cos(Math.PI * ratio));
+                        samples[startFade + i] *= gain;
+                    }
+                }
+            }
+
+            /**
+             * Single continuous Web Audio stream player with Cubic Hermite interpolation,
+             * BiquadFilter chain, and GainNode ramp-down to eliminate trailing noise on 1st playback.
              */
             startContinuousStreamNode(state) {
                 if (this.streamNode) return;
@@ -847,10 +893,8 @@
                 var outputSampleRate = ctx.sampleRate || 24000;
                 var sampleRatioBase = inputSampleRate / outputSampleRate;
 
-                // 2048 buffer size gives rock-solid glitch-free continuity
                 var scriptNode = ctx.createScriptProcessor(2048, 0, 1);
 
-                // Studio vocal filter chain: removes DC offset/low rumble (<85Hz) and hiss (>10.5kHz)
                 var highpass = ctx.createBiquadFilter();
                 highpass.type = 'highpass';
                 highpass.frequency.value = 85;
@@ -858,8 +902,12 @@
 
                 var lowpass = ctx.createBiquadFilter();
                 lowpass.type = 'lowpass';
-                lowpass.frequency.value = 10500;
+                lowpass.frequency.value = 10000;
                 lowpass.Q.value = 0.707;
+
+                var gainNode = ctx.createGain();
+                gainNode.gain.setValueAtTime(1.0, ctx.currentTime);
+                this.streamGainNode = gainNode;
 
                 var self = this;
 
@@ -874,7 +922,6 @@
 
                     var available = state.ringSamples.length;
 
-                    // Wait for initial jitter cushion (~100ms = 2400 samples @ 24kHz) before starting audio output
                     if (!state.hasStartedPlaying) {
                         if (available < 2400 && !state.isTurnComplete) {
                             output.fill(0);
@@ -901,7 +948,6 @@
                         var idx1 = Math.floor(readPos);
 
                         if (idx1 < available) {
-                            // If recovering from a network buffer underrun, trigger a smooth 5ms fade-in
                             if (state.wasUnderrun) {
                                 state.wasUnderrun = false;
                                 state.fadeInProgress = 0;
@@ -917,14 +963,12 @@
                             var y2 = state.ringSamples[idx2];
                             var y3 = state.ringSamples[idx3];
 
-                            // Cubic Hermite (Catmull-Rom) interpolation for artifact-free speed scaling
                             var c0 = y1;
                             var c1 = 0.5 * (y2 - y0);
                             var c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
                             var c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
                             var sampleVal = ((c3 * t + c2) * t + c1) * t + c0;
 
-                            // Gentle 5ms fade-in (120 samples) on initial start and underrun recovery
                             if (state.fadeInProgress < 120) {
                                 sampleVal *= (state.fadeInProgress / 120);
                                 state.fadeInProgress++;
@@ -934,37 +978,45 @@
                             output[i] = sampleVal;
                             readPos += step;
                         } else {
-                            // Underrun or end of stream: decay smoothly to 0 so there is zero click
                             if (!state.isTurnComplete) {
                                 state.wasUnderrun = true;
                             }
-                            state.lastOutputSample *= 0.90;
+                            // Force immediate silence once stream is complete (no trailing noise tail)
+                            state.lastOutputSample = state.isTurnComplete ? 0 : (state.lastOutputSample * 0.85);
                             output[i] = state.lastOutputSample;
                         }
                     }
 
                     state.readPos = readPos;
 
-                    // Compact consumed samples from front of ring buffer periodically (keep 2 samples for cubic lookbehind)
                     var consumed = Math.floor(state.readPos) - 2;
                     if (consumed > 4096) {
                         state.ringSamples.splice(0, consumed);
                         state.readPos -= consumed;
                     }
-                    // Check completion: apply clean 15ms fade-out and stop immediately (no trailing hiss)
-                    if (state.isTurnComplete && Math.floor(state.readPos) >= state.ringSamples.length - 120) {
-                        for (var f = 0; f < outLen; f++) {
-                            var fadeGain = Math.max(0, 1 - (f / Math.min(outLen, 360)));
-                            output[f] *= fadeGain;
+
+                    // Immediately ramp GainNode to 0 and disconnect the exact frame speech ends
+                    if (state.isTurnComplete && Math.floor(state.readPos) >= state.ringSamples.length) {
+                        if (!state.isStopping) {
+                            state.isStopping = true;
+                            try {
+                                var now = ctx.currentTime;
+                                gainNode.gain.setValueAtTime(gainNode.gain.value, now);
+                                gainNode.gain.linearRampToValueAtTime(0, now + 0.015);
+                            } catch (e) {}
+                            setTimeout(function() {
+                                if (state.requestId === self.currentRequestId) {
+                                    self.stopPlayback();
+                                }
+                            }, 18);
                         }
-                        state.lastOutputSample = 0;
-                        self.stopPlayback();
                     }
                 };
 
                 scriptNode.connect(highpass);
                 highpass.connect(lowpass);
-                lowpass.connect(ctx.destination);
+                lowpass.connect(gainNode);
+                gainNode.connect(ctx.destination);
                 this.streamNode = scriptNode;
             }
 
