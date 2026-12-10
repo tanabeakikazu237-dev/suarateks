@@ -684,6 +684,7 @@
                             setup: {
                                 model: modelName,
                                 generationConfig: {
+                                    temperature: 0.0,
                                     responseModalities: ["AUDIO"],
                                     speechConfig: {
                                         voiceConfig: {
@@ -695,7 +696,7 @@
                                 },
                                 systemInstruction: {
                                     parts: [{
-                                        text: "You are a pure Text-to-Speech engine for Indonesian language learning. Read the exact Indonesian text provided by the user aloud clearly and naturally. Do NOT reply, do NOT translate, do NOT explain, and do NOT add any extra words."
+                                        text: "STRICT TTS MODE: Output ONLY the spoken audio of the exact Indonesian text enclosed in quotes. NEVER say greetings, acknowledgments (like 'Baik', 'Tentu', 'Oke'), fillers, or explanations. Start speaking the first word immediately and stop immediately after the last word."
                                     }]
                                 }
                             }
@@ -950,14 +951,14 @@
                         state.ringSamples.splice(0, consumed);
                         state.readPos -= consumed;
                     }
-
-                    // Check completion
-                    if (state.isTurnComplete && Math.floor(state.readPos) >= state.ringSamples.length) {
-                        setTimeout(function() {
-                            if (state.requestId === self.currentRequestId) {
-                                self.stopPlayback();
-                            }
-                        }, 30);
+                    // Check completion: apply clean 15ms fade-out and stop immediately (no trailing hiss)
+                    if (state.isTurnComplete && Math.floor(state.readPos) >= state.ringSamples.length - 120) {
+                        for (var f = 0; f < outLen; f++) {
+                            var fadeGain = Math.max(0, 1 - (f / Math.min(outLen, 360)));
+                            output[f] *= fadeGain;
+                        }
+                        state.lastOutputSample = 0;
+                        self.stopPlayback();
                     }
                 };
 
@@ -1228,7 +1229,7 @@
                         clientContent: {
                             turns: [{
                                 role: "user",
-                                parts: [{ text: speechText }]
+                                parts: [{ text: 'Read aloud verbatim in Indonesian without any introductory words or comments: "' + speechText + '"' }]
                             }],
                             turnComplete: true
                         }
@@ -1285,6 +1286,7 @@
                     setup: {
                         model: modelName,
                         generationConfig: {
+                            temperature: 0.0,
                             responseModalities: ["AUDIO"],
                             speechConfig: {
                                 voiceConfig: {
@@ -1296,7 +1298,7 @@
                         },
                         systemInstruction: {
                             parts: [{
-                                text: "You are a pure Text-to-Speech engine for Indonesian language learning. Read the exact Indonesian text provided by the user aloud clearly and naturally. Do NOT reply, do NOT translate, do NOT explain, and do NOT add any extra words."
+                                text: "STRICT TTS MODE: Output ONLY the spoken audio of the exact Indonesian text enclosed in quotes. NEVER say greetings, acknowledgments (like 'Baik', 'Tentu', 'Oke'), fillers, or explanations. Start speaking the first word immediately and stop immediately after the last word."
                             }]
                         }
                     }
