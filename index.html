@@ -149,7 +149,7 @@
                 </div>
             </div>
 
-            <!-- Whisper JSON Analysis Card -->
+            <!-- Whisper JSON Analysis Card (Audio file upload removed per request) -->
             <div id="playerCard" class="bg-white dark:bg-slate-800 p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm space-y-2 shrink-0">
                 <h3 class="font-extrabold text-xs text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
                     <i class="fa-solid fa-file-code text-red-600"></i> テキスト解析
@@ -560,8 +560,7 @@
                 this.memoryBufferCache = new Map(); // L1 Cache: cacheKey -> AudioBuffer
 
                 this.activeSources = [];
-                this.streamNode = null;
-                this.streamGainNode = null;
+                this.nextPlayTime = 0;
                 this.currentRequestId = 0;
                 this.currentStreamState = null;
 
@@ -622,28 +621,11 @@
                 this.currentRequestId++;
                 this.currentStreamState = null;
 
-                if (this.streamGainNode && this.audioCtx) {
-                    try {
-                        var now = this.audioCtx.currentTime;
-                        this.streamGainNode.gain.cancelScheduledValues(now);
-                        this.streamGainNode.gain.setValueAtTime(0, now);
-                        this.streamGainNode.disconnect();
-                    } catch (e) {}
-                    this.streamGainNode = null;
-                }
-
-                if (this.streamNode) {
-                    try {
-                        this.streamNode.disconnect();
-                        this.streamNode.onaudioprocess = null;
-                    } catch (e) {}
-                    this.streamNode = null;
-                }
-
                 this.activeSources.forEach(src => {
                     try { src.stop(); src.disconnect(); } catch (e) {}
                 });
                 this.activeSources = [];
+                this.nextPlayTime = 0;
 
                 if (this.activeUi.type === 'block' && this.activeUi.blockId) {
                     updateBlockToggleUI(this.activeUi.blockId, 'stopped');
@@ -659,8 +641,7 @@
                 if (isWord) {
                     clean = clean.replace(/^[.,!?;:"'()\[\]{}«»„“]+|[.,!?;:"'()\[\]{}«»„“]+$/g, '');
                 }
-                // v2 prefix invalidates old cached audio that contained spoken intros or trailing noise
-                return (isWord ? 'v2_w:' : 'v2_s:') + clean.toLowerCase();
+                return (isWord ? 'w:' : 's:') + clean.toLowerCase();
             }
 
             cleanTextForSpeech(text, isWord) {
@@ -696,7 +677,6 @@
                             setup: {
                                 model: modelName,
                                 generationConfig: {
-                                    temperature: 0.0,
                                     responseModalities: ["AUDIO"],
                                     speechConfig: {
                                         voiceConfig: {
@@ -708,7 +688,7 @@
                                 },
                                 systemInstruction: {
                                     parts: [{
-                                        text: "You are a non-conversational TTS synthesizer. Read aloud ONLY the exact Indonesian words provided in the user prompt. Do NOT say 'Baik', 'Tentu', 'Oke', 'Ini adalah', or any greeting/intro/outro. Begin pronouncing the first Indonesian word immediately."
+                                        text: "You are a pure Text-to-Speech engine for Indonesian language learning. Read the exact Indonesian text provided by the user aloud clearly and naturally. Do NOT reply, do NOT translate, do NOT explain, and do NOT add any extra words."
                                     }]
                                 }
                             }
@@ -791,6 +771,7 @@
                     return;
                 }
 
+                // If previous socket is closing/closed or setup failed, reset cleanly before connecting
                 if (this.ws && this.ws.readyState !== WebSocket.OPEN) {
                     this.closeWebSocket();
                 }
@@ -836,341 +817,70 @@
                     for (var i = 0; i < serverContent.modelTurn.parts.length; i++) {
                         var part = serverContent.modelTurn.parts[i];
                         if (part.inlineData && part.inlineData.data) {
-                            this.collectPcmChunk(part.inlineData.data, state);
+                            this.enqueuePcmChunk(part.inlineData.data, state);
                         }
                     }
                 }
 
                 if (serverContent.turnComplete) {
                     state.isTurnComplete = true;
-                    this.finalizeAndPlayCleanBuffer(state);
-                }
-            }
-
-            /**
-             * Collects Base64 PCM chunks with strict 16-bit byte-alignment protection
-             * so that 1st playback uses the exact same clean AudioBuffer pipeline as 2nd playback.
-             */
-            collectPcmChunk(base64Data, state) {
-                if (state.requestId !== this.currentRequestId) return;
-
-                var rawBytes = new Uint8Array(base64ToArrayBuffer(base64Data));
-                if (rawBytes.length === 0) return;
-
-                var combinedBytes;
-                if (state.leftoverByte !== null) {
-                    combinedBytes = new Uint8Array(rawBytes.length + 1);
-                    combinedBytes[0] = state.leftoverByte;
-                    combinedBytes.set(rawBytes, 1);
-                    state.leftoverByte = null;
-                } else {
-                    combinedBytes = rawBytes;
-                }
-
-                var usableByteLength = combinedBytes.length & ~1;
-                if (combinedBytes.length % 2 === 1) {
-                    state.leftoverByte = combinedBytes[combinedBytes.length - 1];
-                }
-                if (usableByteLength === 0) return;
-
-                var sampleCount = usableByteLength / 2;
-                var pcm16 = new Int16Array(sampleCount);
-                var dataView = new DataView(combinedBytes.buffer, combinedBytes.byteOffset, usableByteLength);
-
-                for (var i = 0; i < sampleCount; i++) {
-                    pcm16[i] = dataView.getInt16(i * 2, true);
-                }
-
-                state.pcmChunks.push(pcm16);
-            }
-
-            /**
-             * Merges all PCM chunks, trims trailing codec static/hiss, applies smooth
-             * cosine fade-in/fade-out, caches to L1/L2, and plays via AudioBufferSourceNode.
-             */
-            async finalizeAndPlayCleanBuffer(state) {
-                if (state.requestId !== this.currentRequestId) return;
-
-                if (!state.pcmChunks || state.pcmChunks.length === 0) {
-                    this.stopPlayback();
-                    return;
-                }
-
-                var totalSamples = 0;
-                state.pcmChunks.forEach(c => totalSamples += c.length);
-                var mergedPcm16 = new Int16Array(totalSamples);
-                var offset = 0;
-                state.pcmChunks.forEach(c => {
-                    mergedPcm16.set(c, offset);
-                    offset += c.length;
-                });
-
-                var sampleRate = 24000;
-
-                // Trim trailing low-amplitude hiss/static sent right before turnComplete
-                var noiseThresholdInt16 = 180; // ~ -45 dBFS
-                var endIdx = mergedPcm16.length - 1;
-                while (endIdx > 480 && Math.abs(mergedPcm16[endIdx]) < noiseThresholdInt16) {
-                    endIdx--;
-                }
-                var trimmedLength = Math.min(mergedPcm16.length, endIdx + 360); // keep 15ms natural tail
-                var cleanPcm16 = mergedPcm16.subarray(0, trimmedLength);
-
-                // Apply 15ms fade-in and 40ms cosine fade-out to prevent any click or trailing hiss
-                var fadeInLen = Math.min(Math.floor(sampleRate * 0.015), cleanPcm16.length);
-                for (var i = 0; i < fadeInLen; i++) {
-                    var inGain = 0.5 * (1.0 - Math.cos(Math.PI * (i / fadeInLen)));
-                    cleanPcm16[i] = Math.round(cleanPcm16[i] * inGain);
-                }
-
-                var fadeOutLen = Math.min(Math.floor(sampleRate * 0.040), cleanPcm16.length);
-                var fadeOutStart = cleanPcm16.length - fadeOutLen;
-                for (var j = 0; j < fadeOutLen; j++) {
-                    var outGain = 0.5 * (1.0 + Math.cos(Math.PI * (j / fadeOutLen)));
-                    cleanPcm16[fadeOutStart + j] = Math.round(cleanPcm16[fadeOutStart + j] * outGain);
-                }
-
-                // Build clean AudioBuffer and play immediately using the exact same engine as 2nd playback
-                var ctx = this.ensureAudioContext();
-                var fullBuffer = ctx.createBuffer(1, cleanPcm16.length, sampleRate);
-                var channelData = fullBuffer.getChannelData(0);
-                for (var k = 0; k < cleanPcm16.length; k++) {
-                    channelData[k] = cleanPcm16[k] / 32768.0;
-                }
-
-                this.memoryBufferCache.set(state.cacheKey, fullBuffer);
-                this.playAudioBufferDirect(fullBuffer, state.requestId);
-
-                // Persist trimmed & faded WAV to IndexedDB in background
-                var wavBlob = pcmToWav(cleanPcm16, sampleRate);
-                dbPutTtsCache(state.cacheKey, wavBlob, state.isWord);
-            }
-                    }
-                }
-
-                if (serverContent.turnComplete) {
-                    state.isTurnComplete = true;
-                    this.trimTrailingNoiseFromStream(state);
                     this.finalizeAndCacheStream(state);
                 }
             }
 
-            /**
-             * Strips trailing low-level mic/codec hiss sent by Live API right before turnComplete
-             * and applies a smooth 35ms (840 samples @ 24kHz) fade-out to the true speech ending.
-             */
-            trimTrailingNoiseFromStream(state) {
-                var samples = state.ringSamples;
-                if (!samples || samples.length === 0) return;
-
-                // Noise floor threshold (~ -46 dBFS): removes trailing static/breath hiss
-                var noiseThreshold = 0.005;
-                var minKeepIndex = Math.floor(state.readPos) + 240;
-                var endIdx = samples.length - 1;
-
-                while (endIdx > minKeepIndex && Math.abs(samples[endIdx]) < noiseThreshold) {
-                    endIdx--;
-                }
-
-                // Keep a tiny 15ms natural tail after the last voiced sample, discard the rest
-                var cutLength = Math.min(samples.length, endIdx + 360);
-                if (cutLength > Math.floor(state.readPos) && cutLength < samples.length) {
-                    samples.length = cutLength;
-                }
-
-                // Apply smooth 35ms (840 samples) cosine fade-out directly onto the end of ringSamples
-                var fadeLen = Math.min(840, samples.length - Math.floor(state.readPos));
-                if (fadeLen > 0) {
-                    var startFade = samples.length - fadeLen;
-                    for (var i = 0; i < fadeLen; i++) {
-                        var ratio = i / fadeLen;
-                        var gain = 0.5 * (1.0 + Math.cos(Math.PI * ratio));
-                        samples[startFade + i] *= gain;
-                    }
-                }
-            }
-
-            /**
-             * Single continuous Web Audio stream player with Cubic Hermite interpolation,
-             * BiquadFilter chain, and GainNode ramp-down to eliminate trailing noise on 1st playback.
-             */
-            startContinuousStreamNode(state) {
-                if (this.streamNode) return;
-                var ctx = this.ensureAudioContext();
-                var inputSampleRate = 24000;
-                var outputSampleRate = ctx.sampleRate || 24000;
-                var sampleRatioBase = inputSampleRate / outputSampleRate;
-
-                var scriptNode = ctx.createScriptProcessor(2048, 0, 1);
-
-                var highpass = ctx.createBiquadFilter();
-                highpass.type = 'highpass';
-                highpass.frequency.value = 85;
-                highpass.Q.value = 0.707;
-
-                var lowpass = ctx.createBiquadFilter();
-                lowpass.type = 'lowpass';
-                lowpass.frequency.value = 10000;
-                lowpass.Q.value = 0.707;
-
-                var gainNode = ctx.createGain();
-                gainNode.gain.setValueAtTime(1.0, ctx.currentTime);
-                this.streamGainNode = gainNode;
-
-                var self = this;
-
-                scriptNode.onaudioprocess = function(audioProcessingEvent) {
-                    var output = audioProcessingEvent.outputBuffer.getChannelData(0);
-                    var outLen = output.length;
-
-                    if (!self.currentStreamState || state.requestId !== self.currentRequestId) {
-                        output.fill(0);
-                        return;
-                    }
-
-                    var available = state.ringSamples.length;
-
-                    if (!state.hasStartedPlaying) {
-                        if (available < 2400 && !state.isTurnComplete) {
-                            output.fill(0);
-                            return;
-                        }
-                        if (available > 0) {
-                            state.hasStartedPlaying = true;
-                            state.fadeInProgress = 0;
-                            if (self.activeUi.type === 'block' && self.activeUi.blockId) {
-                                updateBlockToggleUI(self.activeUi.blockId, 'playing');
-                            }
-                            if (self.activeUi.wordEl) {
-                                self.activeUi.wordEl.classList.remove('word-loading');
-                                self.activeUi.wordEl.classList.add('word-playing');
-                            }
-                        }
-                    }
-
-                    var rate = window.speechRate || 0.85;
-                    var step = sampleRatioBase * rate;
-                    var readPos = state.readPos;
-
-                    for (var i = 0; i < outLen; i++) {
-                        var idx1 = Math.floor(readPos);
-
-                        if (idx1 < available) {
-                            if (state.wasUnderrun) {
-                                state.wasUnderrun = false;
-                                state.fadeInProgress = 0;
-                            }
-
-                            var t = readPos - idx1;
-                            var idx0 = idx1 > 0 ? idx1 - 1 : idx1;
-                            var idx2 = (idx1 + 1 < available) ? idx1 + 1 : idx1;
-                            var idx3 = (idx1 + 2 < available) ? idx1 + 2 : idx2;
-
-                            var y0 = state.ringSamples[idx0];
-                            var y1 = state.ringSamples[idx1];
-                            var y2 = state.ringSamples[idx2];
-                            var y3 = state.ringSamples[idx3];
-
-                            var c0 = y1;
-                            var c1 = 0.5 * (y2 - y0);
-                            var c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
-                            var c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
-                            var sampleVal = ((c3 * t + c2) * t + c1) * t + c0;
-
-                            if (state.fadeInProgress < 120) {
-                                sampleVal *= (state.fadeInProgress / 120);
-                                state.fadeInProgress++;
-                            }
-
-                            state.lastOutputSample = sampleVal;
-                            output[i] = sampleVal;
-                            readPos += step;
-                        } else {
-                            if (!state.isTurnComplete) {
-                                state.wasUnderrun = true;
-                            }
-                            // Force immediate silence once stream is complete (no trailing noise tail)
-                            state.lastOutputSample = state.isTurnComplete ? 0 : (state.lastOutputSample * 0.85);
-                            output[i] = state.lastOutputSample;
-                        }
-                    }
-
-                    state.readPos = readPos;
-
-                    var consumed = Math.floor(state.readPos) - 2;
-                    if (consumed > 4096) {
-                        state.ringSamples.splice(0, consumed);
-                        state.readPos -= consumed;
-                    }
-
-                    // Immediately ramp GainNode to 0 and disconnect the exact frame speech ends
-                    if (state.isTurnComplete && Math.floor(state.readPos) >= state.ringSamples.length) {
-                        if (!state.isStopping) {
-                            state.isStopping = true;
-                            try {
-                                var now = ctx.currentTime;
-                                gainNode.gain.setValueAtTime(gainNode.gain.value, now);
-                                gainNode.gain.linearRampToValueAtTime(0, now + 0.015);
-                            } catch (e) {}
-                            setTimeout(function() {
-                                if (state.requestId === self.currentRequestId) {
-                                    self.stopPlayback();
-                                }
-                            }, 18);
-                        }
-                    }
-                };
-
-                scriptNode.connect(highpass);
-                highpass.connect(lowpass);
-                lowpass.connect(gainNode);
-                gainNode.connect(ctx.destination);
-                this.streamNode = scriptNode;
-            }
-
-            /**
-             * Decodes incoming Base64 PCM safely with odd-byte alignment protection
-             * and pushes normalized float samples into the continuous ring buffer.
-             */
             enqueuePcmChunk(base64Data, state) {
                 if (state.requestId !== this.currentRequestId) return;
 
-                var rawBytes = new Uint8Array(base64ToArrayBuffer(base64Data));
-                if (rawBytes.length === 0) return;
+                var ctx = this.ensureAudioContext();
+                var pcmBuffer = base64ToArrayBuffer(base64Data);
+                var pcm16 = new Int16Array(pcmBuffer);
+                if (pcm16.length === 0) return;
 
-                // Protect 16-bit PCM byte alignment across chunk boundaries
-                var combinedBytes;
-                if (state.leftoverByte !== null) {
-                    combinedBytes = new Uint8Array(rawBytes.length + 1);
-                    combinedBytes[0] = state.leftoverByte;
-                    combinedBytes.set(rawBytes, 1);
-                    state.leftoverByte = null;
-                } else {
-                    combinedBytes = rawBytes;
-                }
-
-                var usableByteLength = combinedBytes.length & ~1;
-                if (combinedBytes.length % 2 === 1) {
-                    state.leftoverByte = combinedBytes[combinedBytes.length - 1];
-                }
-                if (usableByteLength === 0) return;
-
-                var sampleCount = usableByteLength / 2;
-                var pcm16 = new Int16Array(sampleCount);
-                var dataView = new DataView(combinedBytes.buffer, combinedBytes.byteOffset, usableByteLength);
-
-                for (var i = 0; i < sampleCount; i++) {
-                    var s = dataView.getInt16(i * 2, true);
-                    pcm16[i] = s;
-                    state.ringSamples.push(s / 32768.0);
-                }
-
-                // Store raw Int16 samples for final L1/L2 WAV cache
                 state.pcmChunks.push(pcm16);
 
-                if (!this.streamNode) {
-                    this.startContinuousStreamNode(state);
+                if (!state.hasStartedPlaying) {
+                    state.hasStartedPlaying = true;
+                    if (this.activeUi.type === 'block' && this.activeUi.blockId) {
+                        updateBlockToggleUI(this.activeUi.blockId, 'playing');
+                    }
+                    if (this.activeUi.wordEl) {
+                        this.activeUi.wordEl.classList.remove('word-loading');
+                        this.activeUi.wordEl.classList.add('word-playing');
+                    }
                 }
+
+                var sampleRate = 24000;
+                var audioBuffer = ctx.createBuffer(1, pcm16.length, sampleRate);
+                var channelData = audioBuffer.getChannelData(0);
+                for (var i = 0; i < pcm16.length; i++) {
+                    channelData[i] = pcm16[i] / 32768.0;
+                }
+
+                var source = ctx.createBufferSource();
+                source.buffer = audioBuffer;
+                var rate = window.speechRate || 0.85;
+                source.playbackRate.value = rate;
+                source.connect(ctx.destination);
+
+                var now = ctx.currentTime;
+                if (this.nextPlayTime < now) {
+                    this.nextPlayTime = now + 0.01;
+                }
+                source.start(this.nextPlayTime);
+
+                var effectiveDuration = audioBuffer.duration / rate;
+                this.nextPlayTime += effectiveDuration;
+
+                this.activeSources.push(source);
+
+                source.onended = () => {
+                    var idx = this.activeSources.indexOf(source);
+                    if (idx > -1) this.activeSources.splice(idx, 1);
+
+                    if (state.requestId === this.currentRequestId && state.isTurnComplete && this.activeSources.length === 0) {
+                        this.stopPlayback();
+                    }
+                };
             }
 
             async finalizeAndCacheStream(state) {
@@ -1277,12 +987,7 @@
                         var sampleRate = rateMatch ? parseInt(rateMatch[1], 10) : 24000;
 
                         var pcmBuffer = base64ToArrayBuffer(audioPart.inlineData.data);
-                        var usableLen = pcmBuffer.byteLength & ~1;
-                        var pcm16 = new Int16Array(usableLen / 2);
-                        var dv = new DataView(pcmBuffer, 0, usableLen);
-                        for (var s = 0; s < pcm16.length; s++) {
-                            pcm16[s] = dv.getInt16(s * 2, true);
-                        }
+                        var pcm16 = new Int16Array(pcmBuffer);
                         var wavBlob = pcmToWav(pcm16, sampleRate);
 
                         if (reqId !== this.currentRequestId) return;
@@ -1375,15 +1080,16 @@
                         cacheKey: cacheKey,
                         isWord: isWord,
                         pcmChunks: [],
-                        leftoverByte: null,
+                        hasStartedPlaying: false,
                         isTurnComplete: false
                     };
+                    this.nextPlayTime = 0;
 
                     var clientContentMsg = {
                         clientContent: {
                             turns: [{
                                 role: "user",
-                                parts: [{ text: 'Pronounce only this Indonesian text verbatim (no intro, no greeting): "' + speechText + '"' }]
+                                parts: [{ text: speechText }]
                             }],
                             turnComplete: true
                         }
@@ -1391,7 +1097,7 @@
 
                     this.ws.send(JSON.stringify(clientContentMsg));
                 } catch (err) {
-                    console.warn('[LiveTTS] Live WebSocket error, trying REST TTS fallback:', err);
+                    console.warn('[LiveTTS] Live WebSocket unavailable, trying REST TTS fallback:', err);
                     if (reqId === this.currentRequestId) {
                         try {
                             await this.speakViaRestFallback(apiKey, speechText, cacheKey, isWord, reqId);
@@ -1435,34 +1141,37 @@
                 return fullEntry;
             };
 
-            engine.buildSetupMessage = function(modelName) {
+            engine.buildSetupMessage = function(modelName, includeVoiceConfig) {
+                var genConfig = {
+                    responseModalities: ["AUDIO"]
+                };
+                if (includeVoiceConfig) {
+                    genConfig.speechConfig = {
+                        voiceConfig: {
+                            prebuiltVoiceConfig: {
+                                voiceName: "Puck"
+                            }
+                        }
+                    };
+                }
                 return {
                     setup: {
                         model: modelName,
-                        generationConfig: {
-                            temperature: 0.0,
-                            responseModalities: ["AUDIO"],
-                            speechConfig: {
-                                voiceConfig: {
-                                    prebuiltVoiceConfig: {
-                                        voiceName: "Puck"
-                                    }
-                                }
-                            }
-                        },
+                        generationConfig: genConfig,
                         systemInstruction: {
                             parts: [{
-                                text: "You are a non-conversational TTS synthesizer. Read aloud ONLY the exact Indonesian words provided in the user prompt. Do NOT say 'Baik', 'Tentu', 'Oke', 'Ini adalah', or any greeting/intro/outro. Begin pronouncing the first Indonesian word immediately."
+                                text: "You are a pure Text-to-Speech engine for Indonesian language learning. Read the exact Indonesian text provided by the user aloud clearly and naturally. Do NOT reply, do NOT translate, do NOT explain, and do NOT add any extra words."
                             }]
                         }
                     }
                 };
             };
 
-            engine.tryConnectWithModel = function(apiKey, modelName) {
+            engine.tryConnectWithModelConfig = function(apiKey, modelName, includeVoiceConfig) {
                 var self = this;
                 return new Promise(function(resolve, reject) {
                     var startedAt = Date.now();
+                    var variantLabel = includeVoiceConfig ? 'with-speechConfig(Puck)' : 'audio-only(no-speechConfig)';
                     var wsUrl = 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=' + encodeURIComponent(apiKey);
                     var ws;
                     var lastServerMessage = null;
@@ -1472,11 +1181,12 @@
                     } catch (e) {
                         var ctorDiag = self.recordDiagnostic({
                             model: modelName,
+                            variant: variantLabel,
                             stage: 'WebSocket_ctor',
                             error: e && e.message ? e.message : String(e),
                             elapsedMs: Date.now() - startedAt
                         });
-                        reject(new Error('[' + modelName + '] WebSocket生成失敗: ' + ctorDiag.error));
+                        reject(new Error('[' + modelName + ' / ' + variantLabel + '] WebSocket生成失敗: ' + ctorDiag.error));
                         return;
                     }
 
@@ -1487,18 +1197,20 @@
                             try { ws.close(1000, 'client-timeout'); } catch (e) {}
                             var diag = self.recordDiagnostic({
                                 model: modelName,
+                                variant: variantLabel,
                                 stage: 'setup_timeout',
                                 lastServerMessage: lastServerMessage,
                                 elapsedMs: Date.now() - startedAt
                             });
-                            reject(new Error('[' + modelName + '] setupComplete待ちタイムアウト (' + diag.elapsedMs + 'ms)'));
+                            reject(new Error('[' + modelName + ' / ' + variantLabel + '] setupComplete待ちタイムアウト (' + diag.elapsedMs + 'ms, lastMsg=' + JSON.stringify(lastServerMessage) + ')'));
                         }
                     }, 8000);
 
                     ws.onopen = function() {
-                        var setupMsg = self.buildSetupMessage(modelName);
+                        var setupMsg = self.buildSetupMessage(modelName, includeVoiceConfig);
                         self.recordDiagnostic({
                             model: modelName,
+                            variant: variantLabel,
                             stage: 'ws_open_sent_setup',
                             elapsedMs: Date.now() - startedAt
                         });
@@ -1516,15 +1228,33 @@
                             }
                             lastServerMessage = msg;
 
+                            if (msg.error) {
+                                self.recordDiagnostic({
+                                    model: modelName,
+                                    variant: variantLabel,
+                                    stage: 'server_error_payload',
+                                    serverError: msg.error,
+                                    elapsedMs: Date.now() - startedAt
+                                });
+                            }
+
                             if (msg.setupComplete && !settled) {
                                 settled = true;
                                 clearTimeout(timeoutId);
                                 self.ws = ws;
                                 self.preferredModel = modelName;
+                                self.preferredVoiceConfig = includeVoiceConfig;
                                 self.isSetupComplete = true;
                                 self.setupPromise = null;
                                 self.updateWsBadge('connected');
                                 self.resetIdleTimer();
+
+                                self.recordDiagnostic({
+                                    model: modelName,
+                                    variant: variantLabel,
+                                    stage: 'setup_complete',
+                                    elapsedMs: Date.now() - startedAt
+                                });
 
                                 ws.onmessage = async function(ev2) {
                                     try {
@@ -1542,11 +1272,26 @@
                                     }
                                 };
 
-                                ws.onerror = function() {
+                                ws.onerror = function(errEv) {
+                                    console.error('[LiveTTS] Active WebSocket error event:', {
+                                        model: modelName,
+                                        variant: variantLabel,
+                                        readyState: ws.readyState,
+                                        event: errEv
+                                    });
                                     self.closeWebSocket();
                                 };
 
-                                ws.onclose = function() {
+                                ws.onclose = function(ev2) {
+                                    var decodedReason2 = '';
+                                    try { decodedReason2 = decodeURIComponent(ev2.reason || ''); } catch (rErr) { decodedReason2 = ev2.reason || ''; }
+                                    console.warn('[LiveTTS] Active WebSocket closed:', {
+                                        model: modelName,
+                                        variant: variantLabel,
+                                        code: ev2.code,
+                                        reason: decodedReason2,
+                                        wasClean: ev2.wasClean
+                                    });
                                     self.ws = null;
                                     self.isSetupComplete = false;
                                     self.setupPromise = null;
@@ -1556,14 +1301,24 @@
                                 resolve();
                                 return;
                             }
-                        } catch (parseErr) {}
+                        } catch (parseErr) {
+                            console.error('[LiveTTS] onmessage handler exception:', parseErr);
+                        }
                     };
 
-                    ws.onerror = function() {
+                    ws.onerror = function(errEv) {
                         if (!settled) {
                             settled = true;
                             clearTimeout(timeoutId);
-                            reject(new Error('[' + modelName + '] ws.onerror発生'));
+                            var diag = self.recordDiagnostic({
+                                model: modelName,
+                                variant: variantLabel,
+                                stage: 'ws_error_before_setup',
+                                readyState: ws.readyState,
+                                lastServerMessage: lastServerMessage,
+                                elapsedMs: Date.now() - startedAt
+                            });
+                            reject(new Error('[' + modelName + ' / ' + variantLabel + '] ws.onerror発生 (readyState=' + ws.readyState + ', lastMsg=' + JSON.stringify(lastServerMessage) + ', ' + diag.elapsedMs + 'ms)'));
                         }
                     };
 
@@ -1573,7 +1328,17 @@
                             clearTimeout(timeoutId);
                             var reasonStr = '';
                             try { reasonStr = decodeURIComponent(ev.reason || ''); } catch (e) { reasonStr = ev.reason || ''; }
-                            reject(new Error('[' + modelName + '] 切断 Code=' + ev.code + ', Reason="' + (reasonStr || '(空)') + '"'));
+                            var diag = self.recordDiagnostic({
+                                model: modelName,
+                                variant: variantLabel,
+                                stage: 'ws_close_before_setup',
+                                code: ev.code,
+                                reason: reasonStr || '(empty reason)',
+                                wasClean: ev.wasClean,
+                                lastServerMessage: lastServerMessage,
+                                elapsedMs: Date.now() - startedAt
+                            });
+                            reject(new Error('[' + modelName + ' / ' + variantLabel + '] 切断 Code=' + ev.code + ', Reason="' + (reasonStr || '(空)') + '", Clean=' + ev.wasClean + ', ServerMsg=' + JSON.stringify(lastServerMessage)));
                         }
                     };
                 });
@@ -1585,6 +1350,7 @@
                     try {
                         await self.tryConnectWithModelConfig(apiKey, modelName, true);
                     } catch (errWithVoice) {
+                        // If rejected on setup, also test without speechConfig to isolate voiceConfig vs model/auth/quota
                         try {
                             await self.tryConnectWithModelConfig(apiKey, modelName, false);
                         } catch (errWithoutVoice) {
