@@ -149,7 +149,7 @@
                 </div>
             </div>
 
-            <!-- Whisper JSON Analysis Card (Audio file upload removed per request) -->
+            <!-- Whisper JSON Analysis Card -->
             <div id="playerCard" class="bg-white dark:bg-slate-800 p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm space-y-2 shrink-0">
                 <h3 class="font-extrabold text-xs text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
                     <i class="fa-solid fa-file-code text-red-600"></i> テキスト解析
@@ -771,7 +771,6 @@
                     return;
                 }
 
-                // If previous socket is closing/closed or setup failed, reset cleanly before connecting
                 if (this.ws && this.ws.readyState !== WebSocket.OPEN) {
                     this.closeWebSocket();
                 }
@@ -824,19 +823,79 @@
 
                 if (serverContent.turnComplete) {
                     state.isTurnComplete = true;
+                    // Flush any remaining buffered samples before finalizing
+                    this.flushPendingPcmBuffer(state, true);
                     this.finalizeAndCacheStream(state);
                 }
             }
 
+            /**
+             * Decodes incoming Base64 PCM safely with odd-byte alignment protection,
+             * accumulates into a jitter-free buffer (min ~120ms), applies micro-crossfade/edge smoothing
+             * to eliminate click/pop artifacts, and schedules gapless playback on Web Audio API.
+             */
             enqueuePcmChunk(base64Data, state) {
                 if (state.requestId !== this.currentRequestId) return;
 
-                var ctx = this.ensureAudioContext();
-                var pcmBuffer = base64ToArrayBuffer(base64Data);
-                var pcm16 = new Int16Array(pcmBuffer);
-                if (pcm16.length === 0) return;
+                var rawBytes = new Uint8Array(base64ToArrayBuffer(base64Data));
+                if (rawBytes.length === 0) return;
 
+                // 1. Byte Alignment Protection: Prepend leftover single byte from previous chunk if any
+                var combinedBytes;
+                if (state.leftoverByte !== null) {
+                    combinedBytes = new Uint8Array(rawBytes.length + 1);
+                    combinedBytes[0] = state.leftoverByte;
+                    combinedBytes.set(rawBytes, 1);
+                    state.leftoverByte = null;
+                } else {
+                    combinedBytes = rawBytes;
+                }
+
+                // If total length is odd, hold the trailing 1 byte for the next chunk
+                var usableByteLength = combinedBytes.length & ~1;
+                if (combinedBytes.length % 2 === 1) {
+                    state.leftoverByte = combinedBytes[combinedBytes.length - 1];
+                }
+                if (usableByteLength === 0) return;
+
+                // Safely construct Int16Array using DataView (little-endian PCM16) to guarantee zero alignment errors
+                var sampleCount = usableByteLength / 2;
+                var pcm16 = new Int16Array(sampleCount);
+                var dataView = new DataView(combinedBytes.buffer, combinedBytes.byteOffset, usableByteLength);
+                for (var i = 0; i < sampleCount; i++) {
+                    pcm16[i] = dataView.getInt16(i * 2, true);
+                }
+
+                // Store raw Int16 samples for final L1/L2 WAV cache
                 state.pcmChunks.push(pcm16);
+
+                // Accumulate into streaming playback staging queue
+                state.pendingQueue.push(pcm16);
+                state.pendingSamples += pcm16.length;
+
+                // Wait for ~120ms (2880 samples @ 24kHz) jitter buffer before flushing so chunks connect smoothly
+                var minBatchSamples = state.hasStartedPlaying ? 1920 : 2880;
+                if (state.pendingSamples >= minBatchSamples) {
+                    this.flushPendingPcmBuffer(state, false);
+                }
+            }
+
+            flushPendingPcmBuffer(state, isFinalFlush) {
+                if (state.requestId !== this.currentRequestId) return;
+                if (state.pendingSamples === 0) return;
+
+                var ctx = this.ensureAudioContext();
+                var sampleRate = 24000;
+
+                // Merge staged chunks into one contiguous Int16Array
+                var merged = new Int16Array(state.pendingSamples);
+                var offset = 0;
+                for (var c = 0; c < state.pendingQueue.length; c++) {
+                    merged.set(state.pendingQueue[c], offset);
+                    offset += state.pendingQueue[c].length;
+                }
+                state.pendingQueue = [];
+                state.pendingSamples = 0;
 
                 if (!state.hasStartedPlaying) {
                     state.hasStartedPlaying = true;
@@ -849,11 +908,32 @@
                     }
                 }
 
-                var sampleRate = 24000;
-                var audioBuffer = ctx.createBuffer(1, pcm16.length, sampleRate);
+                var audioBuffer = ctx.createBuffer(1, merged.length, sampleRate);
                 var channelData = audioBuffer.getChannelData(0);
-                for (var i = 0; i < pcm16.length; i++) {
-                    channelData[i] = pcm16[i] / 32768.0;
+
+                // Convert Int16 -> Float32 and apply 3ms micro-ramp (72 samples @ 24kHz) at boundaries
+                // to prevent waveform discontinuity clicks/pops between scheduled buffer nodes
+                var rampSamples = Math.min(72, Math.floor(merged.length / 4));
+                for (var i = 0; i < merged.length; i++) {
+                    var sampleFloat = merged[i] / 32768.0;
+
+                    if (rampSamples > 0) {
+                        if (i < rampSamples) {
+                            // Smooth transition from previous chunk's last sample (or 0 on first chunk)
+                            var tIn = i / rampSamples;
+                            sampleFloat = state.lastSampleFloat * (1 - tIn) + sampleFloat * tIn;
+                        } else if (isFinalFlush && i >= merged.length - rampSamples) {
+                            // Smooth fade-out at the very end of the utterance
+                            var tOut = (merged.length - 1 - i) / rampSamples;
+                            sampleFloat = sampleFloat * Math.max(0, tOut);
+                        }
+                    }
+
+                    channelData[i] = sampleFloat;
+                }
+
+                if (merged.length > 0) {
+                    state.lastSampleFloat = channelData[merged.length - 1];
                 }
 
                 var source = ctx.createBufferSource();
@@ -863,13 +943,17 @@
                 source.connect(ctx.destination);
 
                 var now = ctx.currentTime;
-                if (this.nextPlayTime < now) {
-                    this.nextPlayTime = now + 0.01;
+                // Add slight 45ms lookahead cushion on initial playback start so network jitter won't starve audio
+                if (this.nextPlayTime <= now) {
+                    this.nextPlayTime = now + 0.045;
                 }
-                source.start(this.nextPlayTime);
 
-                var effectiveDuration = audioBuffer.duration / rate;
-                this.nextPlayTime += effectiveDuration;
+                var startTime = this.nextPlayTime;
+                source.start(startTime);
+
+                // Exact sample-accurate duration calculation accounting for playbackRate
+                var exactDuration = (merged.length / sampleRate) / rate;
+                this.nextPlayTime = startTime + exactDuration;
 
                 this.activeSources.push(source);
 
@@ -987,7 +1071,12 @@
                         var sampleRate = rateMatch ? parseInt(rateMatch[1], 10) : 24000;
 
                         var pcmBuffer = base64ToArrayBuffer(audioPart.inlineData.data);
-                        var pcm16 = new Int16Array(pcmBuffer);
+                        var usableLen = pcmBuffer.byteLength & ~1;
+                        var pcm16 = new Int16Array(usableLen / 2);
+                        var dv = new DataView(pcmBuffer, 0, usableLen);
+                        for (var s = 0; s < pcm16.length; s++) {
+                            pcm16[s] = dv.getInt16(s * 2, true);
+                        }
                         var wavBlob = pcmToWav(pcm16, sampleRate);
 
                         if (reqId !== this.currentRequestId) return;
@@ -1080,6 +1169,10 @@
                         cacheKey: cacheKey,
                         isWord: isWord,
                         pcmChunks: [],
+                        pendingQueue: [],
+                        pendingSamples: 0,
+                        leftoverByte: null,
+                        lastSampleFloat: 0,
                         hasStartedPlaying: false,
                         isTurnComplete: false
                     };
@@ -1350,7 +1443,6 @@
                     try {
                         await self.tryConnectWithModelConfig(apiKey, modelName, true);
                     } catch (errWithVoice) {
-                        // If rejected on setup, also test without speechConfig to isolate voiceConfig vs model/auth/quota
                         try {
                             await self.tryConnectWithModelConfig(apiKey, modelName, false);
                         } catch (errWithoutVoice) {
