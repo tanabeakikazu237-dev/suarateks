@@ -704,176 +704,217 @@
                 this.activeAbortController = abortCtrl;
                 var lastErr = null;
 
+                // 単語（isWord）の場合、極端に短い1単語入力をTTSモデルが拒否した際にピリオド付きで自動リトライする候補リスト
+                var textVariants = isWord && !/[.!?]$/.test(speechText)
+                    ? [speechText, speechText + "."]
+                    : [speechText];
+
                 for (var m = 0; m < REST_TTS_MODEL_CANDIDATES.length; m++) {
                     if (reqId !== this.currentRequestId) return;
                     var modelName = REST_TTS_MODEL_CANDIDATES[m];
                     var isDedicatedTtsModel = modelName.includes('-tts');
 
-                    var promptText = isDedicatedTtsModel
-                        ? speechText
-                        : "Read the following Indonesian text aloud clearly and naturally. Do not add any extra words:\n" + speechText;
+                    for (var vIdx = 0; vIdx < textVariants.length; vIdx++) {
+                        if (reqId !== this.currentRequestId) return;
+                        var targetText = textVariants[vIdx];
 
-                    var payload = {
-                        contents: [{
-                            role: "user",
-                            parts: [{ text: promptText }]
-                        }],
-                        generationConfig: {
-                            responseModalities: ["AUDIO"],
-                            speechConfig: {
-                                voiceConfig: {
-                                    prebuiltVoiceConfig: {
-                                        voiceName: "Puck"
-                                    }
-                                }
-                            }
-                        }
-                    };
+                        var promptText = isDedicatedTtsModel
+                            ? targetText
+                            : "Read the following Indonesian text aloud clearly and naturally. Do not add any extra words:\n" + targetText;
 
-                    // 1. SSEストリーミング (:streamGenerateContent?alt=sse) でチャンク受信即再生
-                    try {
-                        var sseUrl = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(modelName) + ':streamGenerateContent?alt=sse&key=' + encodeURIComponent(cleanKey);
-                        var res = await fetch(sseUrl, {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify(payload),
-                            signal: abortCtrl.signal
-                        });
-
-                        if (!res.ok) {
-                            var errBody = await res.text();
-                            throw new Error('SSE TTS (' + modelName + ') HTTP ' + res.status + ': ' + errBody);
-                        }
-
-                        var reader = res.body.getReader();
-                        var decoder = new TextDecoder('utf-8');
-                        var sseBuf = '';
-                        var pcmChunks = [];
-                        var sampleRate = 24000;
-                        var isFirstChunk = true;
-                        var lastSource = null;
-
-                        while (true) {
-                            var readRes = await reader.read();
-                            if (readRes.done) break;
-                            if (reqId !== this.currentRequestId) return;
-
-                            sseBuf += decoder.decode(readRes.value, { stream: true });
-                            var lines = sseBuf.split('\n');
-                            sseBuf = lines.pop() || '';
-
-                            for (var li = 0; li < lines.length; li++) {
-                                var line = lines[li].trim();
-                                if (!line.startsWith('data:')) continue;
-                                var jsonStr = line.slice(5).trim();
-                                if (!jsonStr || jsonStr === '[DONE]') continue;
-
-                                try {
-                                    var chunkObj = JSON.parse(jsonStr);
-                                    var parts = (chunkObj.candidates && chunkObj.candidates[0] && chunkObj.candidates[0].content && chunkObj.candidates[0].content.parts) || [];
-                                    for (var pi = 0; pi < parts.length; pi++) {
-                                        var part = parts[pi];
-                                        if (part.inlineData && part.inlineData.data) {
-                                            var mimeType = part.inlineData.mimeType || 'audio/L16;rate=24000';
-                                            var rateMatch = mimeType.match(/rate=(\d+)/);
-                                            if (rateMatch) sampleRate = parseInt(rateMatch[1], 10);
-
-                                            var pcmBuf = base64ToArrayBuffer(part.inlineData.data);
-                                            var pcm16 = new Int16Array(pcmBuf);
-                                            if (pcm16.length > 0) {
-                                                pcmChunks.push(pcm16);
-                                                lastSource = this.enqueuePcm16Chunk(pcm16, sampleRate, reqId, isFirstChunk);
-                                                isFirstChunk = false;
-                                            }
+                        var payload = {
+                            contents: [{
+                                role: "user",
+                                parts: [{ text: promptText }]
+                            }],
+                            generationConfig: {
+                                responseModalities: ["AUDIO"],
+                                speechConfig: {
+                                    voiceConfig: {
+                                        prebuiltVoiceConfig: {
+                                            voiceName: "Puck"
                                         }
                                     }
-                                } catch (parseErr) {}
+                                }
+                            }
+                        };
+
+                        // 1. 文章再生時（!isWord）は SSEストリーミング (:streamGenerateContent?alt=sse) を優先
+                        if (!isWord) {
+                            try {
+                                var sseUrl = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(modelName) + ':streamGenerateContent?alt=sse&key=' + encodeURIComponent(cleanKey);
+                                var res = await fetch(sseUrl, {
+                                    method: 'POST',
+                                    headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify(payload),
+                                    signal: abortCtrl.signal
+                                });
+
+                                if (!res.ok) {
+                                    var errBody = await res.text();
+                                    throw new Error('SSE TTS (' + modelName + ') HTTP ' + res.status + ': ' + errBody);
+                                }
+
+                                var reader = res.body.getReader();
+                                var decoder = new TextDecoder('utf-8');
+                                var sseBuf = '';
+                                var pcmChunks = [];
+                                var sampleRate = 24000;
+                                var isFirstChunk = true;
+                                var lastSource = null;
+
+                                while (true) {
+                                    var readRes = await reader.read();
+                                    if (readRes.done) break;
+                                    if (reqId !== this.currentRequestId) return;
+
+                                    sseBuf += decoder.decode(readRes.value, { stream: true });
+                                    var lines = sseBuf.split('\n');
+                                    sseBuf = lines.pop() || '';
+
+                                    for (var li = 0; li < lines.length; li++) {
+                                        var line = lines[li].trim();
+                                        if (!line.startsWith('data:')) continue;
+                                        var jsonStr = line.slice(5).trim();
+                                        if (!jsonStr || jsonStr === '[DONE]') continue;
+
+                                        try {
+                                            var chunkObj = JSON.parse(jsonStr);
+                                            var parts = (chunkObj.candidates && chunkObj.candidates[0] && chunkObj.candidates[0].content && chunkObj.candidates[0].content.parts) || [];
+                                            for (var pi = 0; pi < parts.length; pi++) {
+                                                var part = parts[pi];
+                                                if (part.inlineData && part.inlineData.data) {
+                                                    var mimeType = part.inlineData.mimeType || 'audio/L16;rate=24000';
+                                                    var rateMatch = mimeType.match(/rate=(\d+)/);
+                                                    if (rateMatch) sampleRate = parseInt(rateMatch[1], 10);
+
+                                                    var pcmBuf = base64ToArrayBuffer(part.inlineData.data);
+                                                    var pcm16 = new Int16Array(pcmBuf);
+                                                    if (pcm16.length > 0) {
+                                                        pcmChunks.push(pcm16);
+                                                        lastSource = this.enqueuePcm16Chunk(pcm16, sampleRate, reqId, isFirstChunk);
+                                                        isFirstChunk = false;
+                                                    }
+                                                }
+                                            }
+                                        } catch (parseErr) {}
+                                    }
+                                }
+
+                                // ストリーム終端に残ったバッファも念のため処理
+                                if (sseBuf.trim().startsWith('data:')) {
+                                    var tailJson = sseBuf.trim().slice(5).trim();
+                                    if (tailJson && tailJson !== '[DONE]') {
+                                        try {
+                                            var tailObj = JSON.parse(tailJson);
+                                            var tailParts = (tailObj.candidates && tailObj.candidates[0] && tailObj.candidates[0].content && tailObj.candidates[0].content.parts) || [];
+                                            for (var tpi = 0; tpi < tailParts.length; tpi++) {
+                                                var tPart = tailParts[tpi];
+                                                if (tPart.inlineData && tPart.inlineData.data) {
+                                                    var tMime = tPart.inlineData.mimeType || 'audio/L16;rate=24000';
+                                                    var tRateMatch = tMime.match(/rate=(\d+)/);
+                                                    if (tRateMatch) sampleRate = parseInt(tRateMatch[1], 10);
+
+                                                    var tBuf = base64ToArrayBuffer(tPart.inlineData.data);
+                                                    var tPcm16 = new Int16Array(tBuf);
+                                                    if (tPcm16.length > 0) {
+                                                        pcmChunks.push(tPcm16);
+                                                        lastSource = this.enqueuePcm16Chunk(tPcm16, sampleRate, reqId, isFirstChunk);
+                                                        isFirstChunk = false;
+                                                    }
+                                                }
+                                            }
+                                        } catch (tailErr) {}
+                                    }
+                                }
+
+                                if (pcmChunks.length === 0) {
+                                    throw new Error('SSE TTS (' + modelName + ') から音声データを受信できませんでした');
+                                }
+
+                                if (lastSource) {
+                                    lastSource.onended = () => {
+                                        if (reqId === this.currentRequestId) {
+                                            this.stopPlayback();
+                                        }
+                                    };
+                                }
+
+                                // 再生後にL1メモリ＆L2 IndexedDB(WAV)へキャッシュ保存
+                                var totalSamples = 0;
+                                pcmChunks.forEach(function(c) { totalSamples += c.length; });
+                                var mergedPcm16 = new Int16Array(totalSamples);
+                                var offset = 0;
+                                pcmChunks.forEach(function(c) {
+                                    mergedPcm16.set(c, offset);
+                                    offset += c.length;
+                                });
+
+                                var ctx = this.ensureAudioContext();
+                                var fullBuffer = ctx.createBuffer(1, mergedPcm16.length, sampleRate);
+                                var chData = fullBuffer.getChannelData(0);
+                                for (var si = 0; si < mergedPcm16.length; si++) {
+                                    chData[si] = mergedPcm16[si] / 32768.0;
+                                }
+                                this.memoryBufferCache.set(cacheKey, fullBuffer);
+
+                                var wavBlob = pcmToWav(mergedPcm16, sampleRate);
+                                await dbPutTtsCache(cacheKey, wavBlob, isWord);
+                                return;
+
+                            } catch (sseErr) {
+                                if (sseErr && sseErr.name === 'AbortError') throw sseErr;
+                                lastErr = sseErr;
                             }
                         }
 
-                        if (pcmChunks.length === 0) {
-                            throw new Error('SSE TTS (' + modelName + ') から音声データを受信できませんでした');
+                        // 2. 単語再生時（isWord）は最初から一括 :generateContent（生PCM直接再生）を使用しパケット分割エラーを回避
+                        try {
+                            var url = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(modelName) + ':generateContent?key=' + encodeURIComponent(cleanKey);
+                            var res2 = await fetch(url, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify(payload),
+                                signal: abortCtrl.signal
+                            });
+                            if (!res2.ok) {
+                                var errBody2 = await res2.text();
+                                throw new Error('REST TTS (' + modelName + ') HTTP ' + res2.status + ': ' + errBody2);
+                            }
+                            var data = await res2.json();
+                            var candidate0 = data.candidates && data.candidates[0];
+                            var parts2 = (candidate0 && candidate0.content && candidate0.content.parts) || [];
+                            var audioPart = parts2.find(function(p) { return p.inlineData && p.inlineData.data; });
+                            if (!audioPart) {
+                                var reason = (candidate0 && candidate0.finishReason) || 'NO_AUDIO';
+                                throw new Error('REST TTS (' + modelName + ') に音声データが含まれていません (' + reason + ')');
+                            }
+
+                            var mimeType2 = audioPart.inlineData.mimeType || 'audio/L16;rate=24000';
+                            var rateMatch2 = mimeType2.match(/rate=(\d+)/);
+                            var sampleRate2 = rateMatch2 ? parseInt(rateMatch2[1], 10) : 24000;
+
+                            var pcmBuffer2 = base64ToArrayBuffer(audioPart.inlineData.data);
+                            var pcm16_2 = new Int16Array(pcmBuffer2);
+                            if (reqId !== this.currentRequestId) return;
+
+                            var ctx2 = this.ensureAudioContext();
+                            var directBuffer = ctx2.createBuffer(1, pcm16_2.length, sampleRate2);
+                            var chData2 = directBuffer.getChannelData(0);
+                            for (var j = 0; j < pcm16_2.length; j++) {
+                                chData2[j] = pcm16_2[j] / 32768.0;
+                            }
+
+                            this.memoryBufferCache.set(cacheKey, directBuffer);
+                            this.playAudioBufferDirect(directBuffer, reqId);
+
+                            var wavBlob2 = pcmToWav(pcm16_2, sampleRate2);
+                            await dbPutTtsCache(cacheKey, wavBlob2, isWord);
+                            return;
+                        } catch (restErr) {
+                            if (restErr && restErr.name === 'AbortError') throw restErr;
+                            lastErr = restErr;
                         }
-
-                        if (lastSource) {
-                            lastSource.onended = () => {
-                                if (reqId === this.currentRequestId) {
-                                    this.stopPlayback();
-                                }
-                            };
-                        }
-
-                        // 再生後にL1メモリ＆L2 IndexedDB(WAV)へキャッシュ保存
-                        var totalSamples = 0;
-                        pcmChunks.forEach(function(c) { totalSamples += c.length; });
-                        var mergedPcm16 = new Int16Array(totalSamples);
-                        var offset = 0;
-                        pcmChunks.forEach(function(c) {
-                            mergedPcm16.set(c, offset);
-                            offset += c.length;
-                        });
-
-                        var ctx = this.ensureAudioContext();
-                        var fullBuffer = ctx.createBuffer(1, mergedPcm16.length, sampleRate);
-                        var chData = fullBuffer.getChannelData(0);
-                        for (var si = 0; si < mergedPcm16.length; si++) {
-                            chData[si] = mergedPcm16[si] / 32768.0;
-                        }
-                        this.memoryBufferCache.set(cacheKey, fullBuffer);
-
-                        var wavBlob = pcmToWav(mergedPcm16, sampleRate);
-                        await dbPutTtsCache(cacheKey, wavBlob, isWord);
-                        return;
-
-                    } catch (sseErr) {
-                        if (sseErr && sseErr.name === 'AbortError') throw sseErr;
-                        lastErr = sseErr;
-                    }
-
-                    // 2. SSE失敗時は同一モデルの標準 :generateContent（生PCM直接再生）を試行
-                    try {
-                        var url = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(modelName) + ':generateContent?key=' + encodeURIComponent(cleanKey);
-                        var res2 = await fetch(url, {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify(payload),
-                            signal: abortCtrl.signal
-                        });
-                        if (!res2.ok) {
-                            var errBody2 = await res2.text();
-                            throw new Error('REST TTS (' + modelName + ') HTTP ' + res2.status + ': ' + errBody2);
-                        }
-                        var data = await res2.json();
-                        var parts2 = (data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) || [];
-                        var audioPart = parts2.find(function(p) { return p.inlineData && p.inlineData.data; });
-                        if (!audioPart) {
-                            throw new Error('REST TTS (' + modelName + ') に音声データが含まれていません');
-                        }
-
-                        var mimeType2 = audioPart.inlineData.mimeType || 'audio/L16;rate=24000';
-                        var rateMatch2 = mimeType2.match(/rate=(\d+)/);
-                        var sampleRate2 = rateMatch2 ? parseInt(rateMatch2[1], 10) : 24000;
-
-                        var pcmBuffer2 = base64ToArrayBuffer(audioPart.inlineData.data);
-                        var pcm16_2 = new Int16Array(pcmBuffer2);
-                        if (reqId !== this.currentRequestId) return;
-
-                        var ctx2 = this.ensureAudioContext();
-                        var directBuffer = ctx2.createBuffer(1, pcm16_2.length, sampleRate2);
-                        var chData2 = directBuffer.getChannelData(0);
-                        for (var j = 0; j < pcm16_2.length; j++) {
-                            chData2[j] = pcm16_2[j] / 32768.0;
-                        }
-
-                        this.memoryBufferCache.set(cacheKey, directBuffer);
-                        this.playAudioBufferDirect(directBuffer, reqId);
-
-                        var wavBlob2 = pcmToWav(pcm16_2, sampleRate2);
-                        await dbPutTtsCache(cacheKey, wavBlob2, isWord);
-                        return;
-                    } catch (restErr) {
-                        if (restErr && restErr.name === 'AbortError') throw restErr;
-                        lastErr = restErr;
                     }
                 }
 
