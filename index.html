@@ -140,7 +140,7 @@
                 <div class="space-y-1 bg-slate-50 dark:bg-slate-900/60 p-1.5 rounded-lg border border-slate-200/60 dark:border-slate-700/60">
                     <div class="flex items-center justify-between text-[10px] font-bold text-slate-600 dark:text-slate-300">
                         <span><i class="fa-solid fa-bolt text-amber-500 mr-1"></i>ストリーミングTTS</span>
-                        <span id="liveRotationStatusLabel" class="text-emerald-600 font-extrabold">Live (5回ごと更新)</span>
+                        <span id="liveRotationStatusLabel" class="text-emerald-600 font-extrabold">SSE高速TTS優先</span>
                     </div>
                     <div class="flex items-center justify-between text-[9px] text-slate-400">
                         <span id="ttsCacheCountLabel">永続WAVキャッシュ: 計算中...</span>
@@ -978,16 +978,17 @@
                 source.start(0);
             }
 
-            async speakViaRestFallback(apiKey, speechText, cacheKey, isWord, reqId) {
+            // SSEストリーミング受信による超低遅延REST TTS（生のPCMを逐次直接再生）
+            async speakViaRestStreaming(apiKey, speechText, cacheKey, isWord, reqId) {
                 var cleanKey = String(apiKey || '').trim();
                 var lastErr = null;
 
                 for (var m = 0; m < REST_TTS_MODEL_CANDIDATES.length; m++) {
                     if (reqId !== this.currentRequestId) return;
                     var modelName = REST_TTS_MODEL_CANDIDATES[m];
-                    var url = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(modelName) + ':generateContent?key=' + encodeURIComponent(cleanKey);
+                    var sseUrl = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(modelName) + ':streamGenerateContent?alt=sse&key=' + encodeURIComponent(cleanKey);
 
-                    // -tts 専用モデルは指示文(Developer instruction)を受け付けないため、純粋なテキストのみを送信する
+                    // -tts 専用モデルは指示文を受け付けないため純粋なテキストのみを送信
                     var isDedicatedTtsModel = modelName.includes('-tts');
                     var promptText = isDedicatedTtsModel
                         ? speechText
@@ -996,9 +997,7 @@
                     var payload = {
                         contents: [{
                             role: "user",
-                            parts: [{
-                                text: promptText
-                            }]
+                            parts: [{ text: promptText }]
                         }],
                         generationConfig: {
                             responseModalities: ["AUDIO"],
@@ -1012,47 +1011,161 @@
                         }
                     };
 
+                    var controller = new AbortController();
+                    var abortCheckInterval = setInterval(() => {
+                        if (reqId !== this.currentRequestId) {
+                            controller.abort();
+                        }
+                    }, 100);
+
                     try {
-                        await window.apiRateTracker.guardRateLimit();
-                        var res = await fetch(url, {
+                        var res = await fetch(sseUrl, {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify(payload)
+                            body: JSON.stringify(payload),
+                            signal: controller.signal
                         });
+
                         if (!res.ok) {
                             var errBody = await res.text();
-                            throw new Error('REST TTS (' + modelName + ') HTTP ' + res.status + ': ' + errBody);
-                        }
-                        var data = await res.json();
-                        var parts = (data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) || [];
-                        var audioPart = parts.find(function(p) { return p.inlineData && p.inlineData.data; });
-                        if (!audioPart) {
-                            throw new Error('REST TTS (' + modelName + ') に音声データが含まれていません');
+                            throw new Error('SSE TTS (' + modelName + ') HTTP ' + res.status + ': ' + errBody);
                         }
 
-                        var mimeType = audioPart.inlineData.mimeType || 'audio/L16;rate=24000';
-                        var rateMatch = mimeType.match(/rate=(\d+)/);
-                        var sampleRate = rateMatch ? parseInt(rateMatch[1], 10) : 24000;
+                        if (!res.body) {
+                            throw new Error('ReadableStreamがサポートされていません');
+                        }
 
-                        var pcmBuffer = base64ToArrayBuffer(audioPart.inlineData.data);
-                        var pcm16 = new Int16Array(pcmBuffer);
-                        var wavBlob = pcmToWav(pcm16, sampleRate);
+                        var streamState = {
+                            requestId: reqId,
+                            cacheKey: cacheKey,
+                            isWord: isWord,
+                            pcmChunks: [],
+                            hasStartedPlaying: false,
+                            isTurnComplete: false
+                        };
+                        this.currentStreamState = streamState;
+                        this.nextPlayTime = 0;
+
+                        var reader = res.body.getReader();
+                        var decoder = new TextDecoder('utf-8');
+                        var sseBuffer = '';
+
+                        while (true) {
+                            var chunkResult = await reader.read();
+                            if (chunkResult.done) break;
+                            if (reqId !== this.currentRequestId) {
+                                reader.cancel();
+                                clearInterval(abortCheckInterval);
+                                return;
+                            }
+
+                            sseBuffer += decoder.decode(chunkResult.value, { stream: true });
+                            var lines = sseBuffer.split('\n');
+                            sseBuffer = lines.pop() || '';
+
+                            for (var i = 0; i < lines.length; i++) {
+                                var line = lines[i].trim();
+                                if (!line.startsWith('data:')) continue;
+                                var jsonStr = line.slice(5).trim();
+                                if (!jsonStr || jsonStr === '[DONE]') continue;
+
+                                try {
+                                    var parsed = JSON.parse(jsonStr);
+                                    var parts = (parsed.candidates && parsed.candidates[0] && parsed.candidates[0].content && parsed.candidates[0].content.parts) || [];
+                                    for (var p = 0; p < parts.length; p++) {
+                                        if (parts[p].inlineData && parts[p].inlineData.data) {
+                                            this.enqueuePcmChunk(parts[p].inlineData.data, streamState);
+                                        }
+                                    }
+                                } catch (parseErr) {}
+                            }
+                        }
+
+                        clearInterval(abortCheckInterval);
 
                         if (reqId !== this.currentRequestId) return;
 
-                        await dbPutTtsCache(cacheKey, wavBlob, isWord);
+                        if (!streamState.hasStartedPlaying || streamState.pcmChunks.length === 0) {
+                            throw new Error('SSE TTS (' + modelName + ') から音声チャンクが受信されませんでした');
+                        }
 
-                        var ctx = this.ensureAudioContext();
-                        var arrayBuf = await wavBlob.arrayBuffer();
-                        var decodedBuf = await ctx.decodeAudioData(arrayBuf);
-                        if (reqId !== this.currentRequestId) return;
-
-                        this.memoryBufferCache.set(cacheKey, decodedBuf);
-                        this.playAudioBufferDirect(decodedBuf, reqId);
+                        streamState.isTurnComplete = true;
+                        // 再生はすでに進行中なので、バックグラウンドでWAV化してIndexedDBにキャッシュ保存
+                        this.finalizeAndCacheStream(streamState);
                         return;
+
                     } catch (err) {
-                        console.warn('[REST TTS Fallback Error]', err.message);
+                        clearInterval(abortCheckInterval);
+                        if (err.name === 'AbortError' || reqId !== this.currentRequestId) return;
+                        console.warn('[SSE TTS Error]', err.message);
                         lastErr = err;
+                    }
+                }
+
+                // SSEが失敗した場合の標準一括RESTフォールバック（生のPCM直接再生でWAV再デコードを省略）
+                for (var m2 = 0; m2 < REST_TTS_MODEL_CANDIDATES.length; m2++) {
+                    if (reqId !== this.currentRequestId) return;
+                    var modelName2 = REST_TTS_MODEL_CANDIDATES[m2];
+                    var url2 = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(modelName2) + ':generateContent?key=' + encodeURIComponent(cleanKey);
+
+                    var isDedicatedTts2 = modelName2.includes('-tts');
+                    var promptText2 = isDedicatedTts2
+                        ? speechText
+                        : "Read the following Indonesian text aloud clearly and naturally. Do not add any extra words:\n" + speechText;
+
+                    var payload2 = {
+                        contents: [{ role: "user", parts: [{ text: promptText2 }] }],
+                        generationConfig: {
+                            responseModalities: ["AUDIO"],
+                            speechConfig: {
+                                voiceConfig: { prebuiltVoiceConfig: { voiceName: "Puck" } }
+                            }
+                        }
+                    };
+
+                    try {
+                        var res2 = await fetch(url2, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify(payload2)
+                        });
+                        if (!res2.ok) {
+                            var errBody2 = await res2.text();
+                            throw new Error('REST TTS (' + modelName2 + ') HTTP ' + res2.status + ': ' + errBody2);
+                        }
+                        var data2 = await res2.json();
+                        var parts2 = (data2.candidates && data2.candidates[0] && data2.candidates[0].content && data2.candidates[0].content.parts) || [];
+                        var audioPart2 = parts2.find(function(p) { return p.inlineData && p.inlineData.data; });
+                        if (!audioPart2) {
+                            throw new Error('REST TTS (' + modelName2 + ') に音声データが含まれていません');
+                        }
+
+                        var mimeType2 = audioPart2.inlineData.mimeType || 'audio/L16;rate=24000';
+                        var rateMatch2 = mimeType2.match(/rate=(\d+)/);
+                        var sampleRate2 = rateMatch2 ? parseInt(rateMatch2[1], 10) : 24000;
+
+                        var pcmBuffer2 = base64ToArrayBuffer(audioPart2.inlineData.data);
+                        var pcm16_2 = new Int16Array(pcmBuffer2);
+                        if (reqId !== this.currentRequestId) return;
+
+                        // decodeAudioData を通さず直接 AudioBuffer を構築して即再生
+                        var ctx2 = this.ensureAudioContext();
+                        var directBuf = ctx2.createBuffer(1, pcm16_2.length, sampleRate2);
+                        var chData = directBuf.getChannelData(0);
+                        for (var k = 0; k < pcm16_2.length; k++) {
+                            chData[k] = pcm16_2[k] / 32768.0;
+                        }
+
+                        this.memoryBufferCache.set(cacheKey, directBuf);
+                        this.playAudioBufferDirect(directBuf, reqId);
+
+                        // キャッシュ保存は再生開始後に非同期で実行
+                        var wavBlob2 = pcmToWav(pcm16_2, sampleRate2);
+                        dbPutTtsCache(cacheKey, wavBlob2, isWord);
+                        return;
+                    } catch (err2) {
+                        console.warn('[REST TTS Fallback Error]', err2.message);
+                        lastErr = err2;
                     }
                 }
 
@@ -1107,7 +1220,7 @@
                     } catch (decodeErr) {}
                 }
 
-                // L3 Gemini Multimodal Live API Real-Time Streaming（未キャッシュ時のみ）
+                // L3 SSEストリーミングREST TTS（低コスト・システムプロンプトなし・先読み競合なし）
                 var apiKey = getApiKey();
                 if (!apiKey) {
                     this.stopPlayback();
@@ -1121,50 +1234,11 @@
 
                 try {
                     this.ensureAudioContext();
-                    await this.connectLiveSession(apiKey);
-                    if (reqId !== this.currentRequestId) return;
-
-                    this.currentStreamState = {
-                        requestId: reqId,
-                        cacheKey: cacheKey,
-                        isWord: isWord,
-                        pcmChunks: [],
-                        hasStartedPlaying: false,
-                        isTurnComplete: false
-                    };
-                    this.nextPlayTime = 0;
-
-                    var clientContentMsg = {
-                        clientContent: {
-                            turns: [{
-                                role: "user",
-                                parts: [{ text: speechText }]
-                            }],
-                            turnComplete: true
-                        }
-                    };
-
-                    this.ws.send(JSON.stringify(clientContentMsg));
-
-                    // このセッションでの送信回数をインクリメント
-                    this.sessionTurnCount++;
-                    this.updateWsBadge('connected');
-
-                    // N回（MAX_SESSION_TURNS）に達したら、再生完了後に次セッションへローテーション予約
-                    if (this.sessionTurnCount >= this.maxSessionTurns) {
-                        this.rotationPendingAfterPlayback = true;
-                    }
+                    await this.speakViaRestStreaming(apiKey, speechText, cacheKey, isWord, reqId);
                 } catch (err) {
-                    console.warn('[LiveTTS] Live WebSocket unavailable, trying REST TTS fallback:', err);
                     if (reqId === this.currentRequestId) {
-                        try {
-                            await this.speakViaRestFallback(apiKey, speechText, cacheKey, isWord, reqId);
-                        } catch (fallbackErr) {
-                            if (reqId === this.currentRequestId) {
-                                this.stopPlayback();
-                                showToast('音声生成エラー: ' + translateErrorMessage(fallbackErr.message), 'error');
-                            }
-                        }
+                        this.stopPlayback();
+                        showToast('音声生成エラー: ' + translateErrorMessage(err.message), 'error');
                     }
                 }
             }
@@ -1175,6 +1249,15 @@
                         src.playbackRate.value = newRate;
                     } catch (e) {}
                 });
+            }
+        }
+
+        window.liveTtsEngine = new GeminiLiveStreamingTTS(MAX_SESSION_TURNS);
+
+        function updateLiveRotationStatusUI() {
+            var el = document.getElementById('liveRotationStatusLabel');
+            if (el) {
+                el.textContent = 'SSE高速TTS (競合なし)';
             }
         }
 
@@ -2001,7 +2084,7 @@
 
         async function reanalyzeBlocksCore(blocks, apiKey, fileNameLabel, onProgress) {
             var totalBlocks = blocks.length;
-            var defaultChunkSize = 8;
+            var defaultChunkSize = 16;
             var accumulatedVocabMap = new Map();
 
             blocks.forEach(function(b) { if (!b.grammarExplanation || b.grammarExplanation === '解析中...') b.grammarExplanation = '解析中...'; });
