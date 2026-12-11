@@ -540,7 +540,7 @@
         }
 
         // ---------- Gemini REST SSE Streaming TTS Engine ----------
-        //    (gemini-2.5-flash-preview-tts 優先 / 文節キャッシュからの単語即時切り出し対応)
+        //    (gemini-2.5-flash-preview-tts 優先 / 文節再生後のバックグラウンド並列単語プリキャッシュ対応)
         class GeminiStreamingTTS {
             constructor() {
                 this.audioCtx = null;
@@ -549,6 +549,7 @@
                 this.nextPlayTime = 0;
                 this.currentRequestId = 0;
                 this.activeAbortController = null;
+                this.prefetchInFlight = new Set();
 
                 this.activeUi = {
                     type: null,      // 'block' | 'word'
@@ -629,7 +630,7 @@
                 return clean;
             }
 
-            playAudioBufferDirect(audioBuffer, reqId, sliceMeta) {
+            playAudioBufferDirect(audioBuffer, reqId) {
                 if (reqId !== this.currentRequestId) return;
                 var ctx = this.ensureAudioContext();
 
@@ -653,126 +654,97 @@
                         this.stopPlayback();
                     }
                 };
-                if (sliceMeta && typeof sliceMeta.offset === 'number' && typeof sliceMeta.duration === 'number') {
-                    source.start(0, Math.max(0, sliceMeta.offset), Math.max(0.08, sliceMeta.duration));
-                } else {
-                    source.start(0);
-                }
+                source.start(0);
             }
 
-            // 文節AudioBufferの無音区間・発話区間と単語重みから該当単語の切り出し範囲を計算
-            estimateWordSliceFromSentenceBuffer(audioBuffer, sentenceText, targetWordIndex, targetWordClean) {
-                var words = String(sentenceText || '').trim().split(/\s+/).filter(Boolean);
-                if (words.length === 0) return null;
+            // 文節再生時、その文節内の単語の自然な単体音声を裏側で並列事前キャッシュ
+            async prefetchWordsInSentence(sentenceText) {
+                var apiKey = getApiKey();
+                if (!apiKey || !sentenceText) return;
 
-                var idx = targetWordIndex;
-                if (typeof idx !== 'number' || idx < 0 || idx >= words.length) {
-                    var targetLow = String(targetWordClean || '').toLowerCase();
-                    idx = words.findIndex(function(w) {
-                        return w.replace(/^[.,!?;:"'()\[\]{}«»„“]+|[.,!?;:"'()\[\]{}«»„“]+$/g, '').toLowerCase() === targetLow;
-                    });
-                    if (idx === -1) return null;
+                var tokens = String(sentenceText).split(/\s+/);
+                var uniqueWords = [];
+                var seen = new Set();
+
+                for (var i = 0; i < tokens.length; i++) {
+                    var clean = this.cleanTextForSpeech(tokens[i], true);
+                    if (!clean || clean.length < 2) continue;
+                    var low = clean.toLowerCase();
+                    if (seen.has(low)) continue;
+                    seen.add(low);
+
+                    var wKey = this.normalizeCacheKey(clean, true);
+                    if (this.memoryBufferCache.has(wKey) || this.prefetchInFlight.has(wKey)) continue;
+                    uniqueWords.push({ clean: clean, key: wKey });
+                    if (uniqueWords.length >= 8) break;
                 }
 
-                var chData = audioBuffer.getChannelData(0);
-                var sr = audioBuffer.sampleRate;
-                var frameLen = Math.max(1, Math.floor(sr * 0.015));
-                var numFrames = Math.floor(chData.length / frameLen);
-                var rmsList = new Float32Array(numFrames);
-                var maxRms = 0;
+                if (uniqueWords.length === 0) return;
 
-                for (var f = 0; f < numFrames; f++) {
-                    var sum = 0;
-                    var base = f * frameLen;
-                    for (var s = 0; s < frameLen; s++) {
-                        var v = chData[base + s];
-                        sum += v * v;
-                    }
-                    var rms = Math.sqrt(sum / frameLen);
-                    rmsList[f] = rms;
-                    if (rms > maxRms) maxRms = rms;
-                }
+                var self = this;
+                var cleanKey = String(apiKey).trim();
+                var modelName = REST_TTS_MODEL_CANDIDATES[0];
 
-                var silenceThresh = Math.max(0.008, maxRms * 0.08);
-                var firstActiveFrame = 0;
-                var lastActiveFrame = numFrames - 1;
-                while (firstActiveFrame < numFrames && rmsList[firstActiveFrame] < silenceThresh) firstActiveFrame++;
-                while (lastActiveFrame > firstActiveFrame && rmsList[lastActiveFrame] < silenceThresh) lastActiveFrame--;
+                var batch = uniqueWords.slice(0, 4);
+                await Promise.all(batch.map(async function(item) {
+                    self.prefetchInFlight.add(item.key);
+                    try {
+                        var existing = await dbGetTtsCache(item.key);
+                        if (existing && existing.wavBlob) {
+                            var ctx0 = self.ensureAudioContext();
+                            var buf0 = await ctx0.decodeAudioData(await existing.wavBlob.arrayBuffer());
+                            self.memoryBufferCache.set(item.key, buf0);
+                            return;
+                        }
 
-                var speechStart = Math.max(0, (firstActiveFrame * frameLen) / sr - 0.03);
-                var speechEnd = Math.min(audioBuffer.duration, ((lastActiveFrame + 1) * frameLen) / sr + 0.05);
-                var activeDur = Math.max(0.15, speechEnd - speechStart);
+                        var payload = {
+                            contents: [{ role: "user", parts: [{ text: item.clean }] }],
+                            generationConfig: {
+                                responseModalities: ["AUDIO"],
+                                speechConfig: {
+                                    voiceConfig: {
+                                        prebuiltVoiceConfig: { voiceName: "Puck" }
+                                    }
+                                }
+                            }
+                        };
 
-                var weights = words.map(function(w) {
-                    var clean = w.replace(/^[.,!?;:"'()\[\]{}«»„“]+|[.,!?;:"'()\[\]{}«»„“]+$/g, '');
-                    var pauseBonus = /[,;:]/.test(w) ? 2.2 : (/[.!?]/.test(w) ? 2.8 : 0);
-                    return Math.max(2, clean.length) + 1.2 + pauseBonus;
-                });
-
-                var totalWeight = weights.reduce(function(a, b) { return a + b; }, 0);
-                var accBefore = 0;
-                for (var i = 0; i < idx; i++) accBefore += weights[i];
-
-                var rawStart = speechStart + activeDur * (accBefore / totalWeight);
-                var rawDur = activeDur * (weights[idx] / totalWeight);
-
-                var cleanTarget = words[idx].replace(/^[.,!?;:"'()\[\]{}«»„“]+|[.,!?;:"'()\[\]{}«»„“]+$/g, '');
-                var pureWordRatio = (Math.max(2, cleanTarget.length) + 1.2) / weights[idx];
-                var spokenDur = rawDur * pureWordRatio;
-
-                var padBefore = 0.045;
-                var padAfter = 0.075;
-                var offset = Math.max(0, rawStart - padBefore);
-                var duration = Math.min(audioBuffer.duration - offset, spokenDur + padBefore + padAfter);
-
-                return { offset: offset, duration: duration };
-            }
-
-            // キャッシュ済み文節音声（L1またはL2）を探して単語区間を切り出す
-            async findSlicedWordFromSentenceCache(speechText, sentenceText, wordIndex) {
-                var ctx = this.ensureAudioContext();
-                var candidateSentences = [];
-
-                if (sentenceText) {
-                    candidateSentences.push({ text: sentenceText, wordIndex: wordIndex });
-                } else if (Array.isArray(window.transcriptBlocks)) {
-                    var lowWord = speechText.toLowerCase();
-                    for (var i = 0; i < window.transcriptBlocks.length; i++) {
-                        var bText = window.transcriptBlocks[i].indonesian || '';
-                        var tokens = bText.split(/\s+/);
-                        var foundIdx = tokens.findIndex(function(t) {
-                            return t.replace(/^[.,!?;:"'()\[\]{}«»„“]+|[.,!?;:"'()\[\]{}«»„“]+$/g, '').toLowerCase() === lowWord;
+                        var url = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(modelName) + ':generateContent?key=' + encodeURIComponent(cleanKey);
+                        var res = await fetch(url, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify(payload)
                         });
-                        if (foundIdx !== -1) {
-                            candidateSentences.push({ text: bText, wordIndex: foundIdx });
-                        }
-                    }
-                }
+                        if (!res.ok) return;
 
-                for (var c = 0; c < candidateSentences.length; c++) {
-                    var cand = candidateSentences[c];
-                    var sKey = this.normalizeCacheKey(cand.text, false);
-                    var sBuf = this.memoryBufferCache.get(sKey) || null;
+                        var data = await res.json();
+                        var parts = (data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) || [];
+                        var audioPart = parts.find(function(p) { return p.inlineData && p.inlineData.data; });
+                        if (!audioPart) return;
 
-                    if (!sBuf) {
-                        var dbRec = await dbGetTtsCache(sKey);
-                        if (dbRec && dbRec.wavBlob) {
-                            try {
-                                var arr = await dbRec.wavBlob.arrayBuffer();
-                                sBuf = await ctx.decodeAudioData(arr);
-                                this.memoryBufferCache.set(sKey, sBuf);
-                            } catch (e) {}
-                        }
-                    }
+                        var mimeType = audioPart.inlineData.mimeType || 'audio/L16;rate=24000';
+                        var rateMatch = mimeType.match(/rate=(\d+)/);
+                        var sampleRate = rateMatch ? parseInt(rateMatch[1], 10) : 24000;
 
-                    if (sBuf) {
-                        var slice = this.estimateWordSliceFromSentenceBuffer(sBuf, cand.text, cand.wordIndex, speechText);
-                        if (slice) {
-                            return { buffer: sBuf, slice: slice };
+                        var pcmBuf = base64ToArrayBuffer(audioPart.inlineData.data);
+                        var pcm16 = new Int16Array(pcmBuf);
+                        if (pcm16.length === 0) return;
+
+                        var ctx = self.ensureAudioContext();
+                        var audioBuf = ctx.createBuffer(1, pcm16.length, sampleRate);
+                        var chData = audioBuf.getChannelData(0);
+                        for (var j = 0; j < pcm16.length; j++) {
+                            chData[j] = pcm16[j] / 32768.0;
                         }
+                        self.memoryBufferCache.set(item.key, audioBuf);
+
+                        var wavBlob = pcmToWav(pcm16, sampleRate);
+                        await dbPutTtsCache(item.key, wavBlob, true);
+                    } catch (e) {
+                    } finally {
+                        self.prefetchInFlight.delete(item.key);
                     }
-                }
-                return null;
+                }));
             }
 
             enqueuePcm16Chunk(pcm16, sampleRate, reqId, isFirstChunk) {
@@ -1039,8 +1011,6 @@
                 var isWord = Boolean(options && options.isWord);
                 var blockId = (options && options.blockId) || null;
                 var wordEl = (options && options.wordEl) || null;
-                var sentenceText = (options && options.sentenceText) || '';
-                var wordIndex = (options && typeof options.wordIndex === 'number') ? options.wordIndex : -1;
 
                 var speechText = this.cleanTextForSpeech(text, isWord);
                 if (!speechText) return;
@@ -1061,14 +1031,9 @@
                     wordEl: wordEl
                 };
 
-                // 0. 単語再生時：すでに再生済みの文節キャッシュ（L1/L2）があれば該当単語区間を切り出して0ms即時再生
-                if (isWord) {
-                    var slicedHit = await this.findSlicedWordFromSentenceCache(speechText, sentenceText, wordIndex);
-                    if (reqId !== this.currentRequestId) return;
-                    if (slicedHit && slicedHit.buffer && slicedHit.slice) {
-                        this.playAudioBufferDirect(slicedHit.buffer, reqId, slicedHit.slice);
-                        return;
-                    }
+                // 文節再生時は裏側で含まれる単語の自然な単体音声を事前キャッシュ
+                if (!isWord) {
+                    this.prefetchWordsInSentence(speechText);
                 }
 
                 // 1. L1 Memory AudioBuffer Cache (0ms / API課金なし)
@@ -2038,18 +2003,15 @@
             });
         }
 
-        function makeInteractiveWordsHtml(text, sentenceText) {
+        function makeInteractiveWordsHtml(text) {
             if (!text) return '';
-            var safeSentence = String(sentenceText || text).replace(/'/g, "\\'");
             var tokens = String(text).split(/(\s+)/);
-            var wordIdx = 0;
             return tokens.map(function(token) {
                 if (!token.trim()) return token;
-                var currentIdx = wordIdx++;
                 var cleanWord = token.replace(/^[.,!?;:"'()\[\]{}«»„“]+|[.,!?;:"'()\[\]{}«»„“]+$/g, '');
                 if (!cleanWord) return token;
                 var safeWord = cleanWord.replace(/'/g, "\\'");
-                return '<span class="word-clickable" onclick="event.stopPropagation(); speakWordLiveTTS(\'' + safeWord + '\', this, { sentenceText: \'' + safeSentence + '\', wordIndex: ' + currentIdx + ' })" title="クリックで即時発音">' + token + '</span>';
+                return '<span class="word-clickable" onclick="event.stopPropagation(); speakWordLiveTTS(\'' + safeWord + '\', this)" title="クリックで即時発音">' + token + '</span>';
             }).join('');
         }
 
@@ -2073,7 +2035,7 @@
                             '<i class="fa-solid fa-volume-high text-xs"></i>' +
                         '</button>' +
                     '</div>' +
-                    '<p class="dynamic-text-indo font-bold text-slate-800 dark:text-slate-100 tracking-tight">' + makeInteractiveWordsHtml(block.indonesian, block.indonesian) + '</p>' +
+                    '<p class="dynamic-text-indo font-bold text-slate-800 dark:text-slate-100 tracking-tight">' + makeInteractiveWordsHtml(block.indonesian) + '</p>' +
                     '<p class="dynamic-text-ja font-medium text-slate-600 dark:text-slate-300 border-t border-slate-100 dark:border-slate-700/70 pt-2">' + (block.japanese || '') + '</p>' +
                 '</div>';
             }).join('');
@@ -2112,7 +2074,7 @@
                             '<i class="fa-solid fa-volume-high text-xs"></i>' +
                         '</button>' +
                     '</div>' +
-                    '<p class="dynamic-text-indo font-extrabold text-slate-800 dark:text-slate-100">' + makeInteractiveWordsHtml(block.indonesian, block.indonesian) + '</p>' +
+                    '<p class="dynamic-text-indo font-extrabold text-slate-800 dark:text-slate-100">' + makeInteractiveWordsHtml(block.indonesian) + '</p>' +
                     '<div class="bg-slate-50 dark:bg-slate-900/80 p-3 rounded-lg border border-slate-200/70 dark:border-slate-700/70 text-xs sm:text-sm text-slate-700 dark:text-slate-300 leading-relaxed">' +
                         formatGrammarHtml(block.grammarExplanation || '解析データなし') +
                     '</div>' +
