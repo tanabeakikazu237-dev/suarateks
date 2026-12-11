@@ -350,17 +350,17 @@
         // Liveセッションの自動ローテーション上限（N回ごとに新しいセッションへ更新）
         const MAX_SESSION_TURNS = 5;
 
-        // Live API candidate models ordered from newest to fallback
+        // Live API candidate models (実在する音声対応Liveモデルのみを指定)
         const LIVE_MODEL_CANDIDATES = [
             "models/gemini-2.5-flash-native-audio-preview-12-2025",
             "models/gemini-live-2.5-flash-preview",
-            "models/gemini-3.8-live",
-            "models/gemini-4-live"
+            "models/gemini-2.0-flash-exp"
         ];
 
+        // REST TTS candidate models (実在するTTS専用モデルおよび音声出力対応モデル)
         const REST_TTS_MODEL_CANDIDATES = [
-            "gemini-2.5-flash",
-            "gemini-3.8-flash-tts"
+            "gemini-2.5-flash-preview-tts",
+            "gemini-2.5-flash"
         ];
 
         const INDO_STOP_WORDS = new Set([
@@ -987,11 +987,17 @@
                     var modelName = REST_TTS_MODEL_CANDIDATES[m];
                     var url = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(modelName) + ':generateContent?key=' + encodeURIComponent(cleanKey);
 
+                    // -tts 専用モデルは指示文(Developer instruction)を受け付けないため、純粋なテキストのみを送信する
+                    var isDedicatedTtsModel = modelName.includes('-tts');
+                    var promptText = isDedicatedTtsModel
+                        ? speechText
+                        : "Read the following Indonesian text aloud clearly and naturally. Do not add any extra words:\n" + speechText;
+
                     var payload = {
                         contents: [{
                             role: "user",
                             parts: [{
-                                text: "Read the following Indonesian text aloud clearly and naturally. Do not add any extra words:\n" + speechText
+                                text: promptText
                             }]
                         }],
                         generationConfig: {
@@ -1045,11 +1051,12 @@
                         this.playAudioBufferDirect(decodedBuf, reqId);
                         return;
                     } catch (err) {
+                        console.warn('[REST TTS Fallback Error]', err.message);
                         lastErr = err;
                     }
                 }
 
-                throw lastErr || new Error('音声生成フォールバックに失敗しました');
+                throw lastErr || new Error('Gemini APIでの音声生成に失敗しました');
             }
 
             async speak(text, options) {
