@@ -349,8 +349,7 @@
 
         // REST TTS candidate models（gemini-2.5-flash-preview-tts を最優先）
         const REST_TTS_MODEL_CANDIDATES = [
-            "gemini-2.5-flash-preview-tts",
-            "gemini-2.5-flash"
+            "gemini-2.5-flash-preview-tts"
         ];
 
         // Google Cloud Text-to-Speech 単語専用ボイス候補（超高速・文字数課金のみ）
@@ -784,20 +783,15 @@
                 for (var m = 0; m < REST_TTS_MODEL_CANDIDATES.length; m++) {
                     if (reqId !== this.currentRequestId) return;
                     var modelName = REST_TTS_MODEL_CANDIDATES[m];
-                    var isDedicatedTtsModel = modelName.includes('-tts');
 
                     for (var vIdx = 0; vIdx < textVariants.length; vIdx++) {
                         if (reqId !== this.currentRequestId) return;
                         var targetText = textVariants[vIdx];
 
-                        var promptText = isDedicatedTtsModel
-                            ? targetText
-                            : "Read the following Indonesian text aloud clearly and naturally. Do not add any extra words:\n" + targetText;
-
+                        // ★重要: gemini-2.5-flash-preview-tts は role:"user" を含めると 400 Bad Request になるため parts のみを送信
                         var payload = {
                             contents: [{
-                                role: "user",
-                                parts: [{ text: promptText }]
+                                parts: [{ text: targetText }]
                             }],
                             generationConfig: {
                                 responseModalities: ["AUDIO"],
