@@ -353,6 +353,13 @@
             "gemini-2.5-flash"
         ];
 
+        // Google Cloud Text-to-Speech 単語専用ボイス候補（超高速・文字数課金のみ）
+        const CLOUD_TTS_WORD_VOICES = [
+            { languageCode: "id-ID", name: "id-ID-Chirp3-HD-Puck" },
+            { languageCode: "id-ID", name: "id-ID-Wavenet-A" },
+            { languageCode: "id-ID", name: "id-ID-Standard-A" }
+        ];
+
         const INDO_STOP_WORDS = new Set([
             'a','di','ke','dan','yang','ini','itu','ada','dari','pada','atau','untuk','agar','bisa','sudah',
             'saya','anda','mereka','kita','kami','dia','ia','ya','tidak','bukan','pula','lagi','juga','saja',
@@ -541,6 +548,7 @@
 
         // ---------- Gemini REST SSE Streaming TTS Engine ----------
         //    (gemini-2.5-flash-preview-tts 優先 / 1リクエストバッチ結合単語プリキャッシュ対応)
+        // ---------- Gemini REST SSE Streaming TTS + Cloud TTS Word Engine ----------
         class GeminiStreamingTTS {
             constructor() {
                 this.audioCtx = null;
@@ -549,7 +557,6 @@
                 this.nextPlayTime = 0;
                 this.currentRequestId = 0;
                 this.activeAbortController = null;
-                this.prefetchInFlight = new Set();
 
                 this.activeUi = {
                     type: null,      // 'block' | 'word'
@@ -657,251 +664,69 @@
                 source.start(0);
             }
 
-            // 進化版A：Top-(N-1) 最大無音ギャップ選択方式
-            // 音声全体から「無音が長い場所」を上位 (expectedCount - 1) 個だけ選び、100%確実に expectedCount 個へ分割する
-            detectSpeechSegments(pcm16, sampleRate, expectedCount) {
-                if (expectedCount <= 0 || pcm16.length === 0) return [];
+            // 単語専用：Google Cloud Text-to-Speech API（超高速・履歴蓄積なし・文字数課金のみ）
+            async speakWordViaCloudTts(apiKey, wordText, cacheKey, reqId) {
+                var cleanKey = String(apiKey || '').trim();
+                var abortCtrl = new AbortController();
+                this.activeAbortController = abortCtrl;
+                var url = 'https://texttospeech.googleapis.com/v1/text:synthesize?key=' + encodeURIComponent(cleanKey);
+                var lastErr = null;
 
-                var windowSamples = Math.max(1, Math.floor(sampleRate * 0.01)); // 10ms窓
-                var ampThreshold = 380; // Int16振幅しきい値
-                var totalWindows = Math.floor(pcm16.length / windowSamples);
-                if (totalWindows === 0) return [{ start: 0, end: pcm16.length }];
-
-                var isLoud = new Uint8Array(totalWindows);
-                var firstLoudWin = -1;
-                var lastLoudWin = -1;
-
-                for (var w = 0; w < totalWindows; w++) {
-                    var sIdx = w * windowSamples;
-                    var eIdx = Math.min(pcm16.length, sIdx + windowSamples);
-                    var sumSq = 0;
-                    for (var j = sIdx; j < eIdx; j++) {
-                        var v = pcm16[j];
-                        sumSq += v * v;
-                    }
-                    var rms = Math.sqrt(sumSq / (eIdx - sIdx));
-                    if (rms > ampThreshold) {
-                        isLoud[w] = 1;
-                        if (firstLoudWin === -1) firstLoudWin = w;
-                        lastLoudWin = w;
-                    }
-                }
-
-                // 無音のみの場合は均等分割フォールバック
-                if (firstLoudWin === -1) {
-                    var evenSegs = [];
-                    var step = Math.floor(pcm16.length / expectedCount);
-                    for (var e = 0; e < expectedCount; e++) {
-                        evenSegs.push({
-                            start: e * step,
-                            end: e === expectedCount - 1 ? pcm16.length : (e + 1) * step
-                        });
-                    }
-                    return evenSegs;
-                }
-
-                var overallStartSample = firstLoudWin * windowSamples;
-                var overallEndSample = Math.min(pcm16.length, (lastLoudWin + 1) * windowSamples);
-
-                if (expectedCount === 1) {
-                    return [{ start: overallStartSample, end: overallEndSample }];
-                }
-
-                // 最初の発話〜最後の発話の間にあるすべての無音区間（ギャップ）を収集
-                var silenceGaps = [];
-                var inSilence = false;
-                var silStartWin = 0;
-
-                for (var idx = firstLoudWin; idx <= lastLoudWin; idx++) {
-                    if (isLoud[idx] === 0) {
-                        if (!inSilence) {
-                            inSilence = true;
-                            silStartWin = idx;
-                        }
-                    } else if (inSilence) {
-                        inSilence = false;
-                        silenceGaps.push({
-                            startWin: silStartWin,
-                            endWin: idx,
-                            lengthWin: idx - silStartWin
-                        });
-                    }
-                }
-
-                var neededSplits = expectedCount - 1;
-
-                // 無音ギャップが十分な数ある場合：長さ順に上位 (expectedCount - 1) 個を選出し、時間順に戻す
-                if (silenceGaps.length >= neededSplits) {
-                    var topGaps = silenceGaps
-                        .slice()
-                        .sort(function(a, b) { return b.lengthWin - a.lengthWin; })
-                        .slice(0, neededSplits)
-                        .sort(function(a, b) { return a.startWin - b.startWin; });
-
-                    var resultSegments = [];
-                    var curStart = overallStartSample;
-
-                    for (var g = 0; g < topGaps.length; g++) {
-                        var gap = topGaps[g];
-                        var segEnd = Math.min(pcm16.length, gap.startWin * windowSamples);
-                        var nextStart = Math.min(pcm16.length, gap.endWin * windowSamples);
-                        resultSegments.push({
-                            start: curStart,
-                            end: Math.max(curStart + 1, segEnd)
-                        });
-                        curStart = nextStart;
-                    }
-
-                    resultSegments.push({
-                        start: curStart,
-                        end: Math.max(curStart + 1, overallEndSample)
-                    });
-
-                    return resultSegments;
-                }
-
-                // 万が一ギャップ数が不足した場合は既存ギャップ＋最長区間の中間分割で必ず expectedCount 個にする
-                var fallbackSegments = [];
-                var curS = overallStartSample;
-                silenceGaps.sort(function(a, b) { return a.startWin - b.startWin; });
-                for (var sg = 0; sg < silenceGaps.length; sg++) {
-                    var gItem = silenceGaps[sg];
-                    fallbackSegments.push({
-                        start: curS,
-                        end: Math.max(curS + 1, gItem.startWin * windowSamples)
-                    });
-                    curS = gItem.endWin * windowSamples;
-                }
-                fallbackSegments.push({
-                    start: curS,
-                    end: Math.max(curS + 1, overallEndSample)
-                });
-
-                while (fallbackSegments.length < expectedCount) {
-                    var longestIdx = 0;
-                    var longestLen = -1;
-                    for (var fs = 0; fs < fallbackSegments.length; fs++) {
-                        var len = fallbackSegments[fs].end - fallbackSegments[fs].start;
-                        if (len > longestLen) {
-                            longestLen = len;
-                            longestIdx = fs;
-                        }
-                    }
-                    var target = fallbackSegments[longestIdx];
-                    var mid = Math.floor((target.start + target.end) / 2);
-                    fallbackSegments.splice(longestIdx, 1,
-                        { start: target.start, end: mid },
-                        { start: mid, end: target.end }
-                    );
-                }
-
-                return fallbackSegments;
-            }
-
-            // 進化版A：1回のAPIリクエストで文節内の未キャッシュ単語をまとめて生成し、Top-(N-1)最大無音ギャップで100%確実に分割・一括キャッシュ
-            async prefetchWordsInSentence(sentenceText) {
-                var apiKey = getApiKey();
-                if (!apiKey || !sentenceText) return;
-
-                var tokens = String(sentenceText).split(/\s+/);
-                var uniqueWords = [];
-                var seen = new Set();
-
-                for (var i = 0; i < tokens.length; i++) {
-                    var clean = this.cleanTextForSpeech(tokens[i], true);
-                    if (!clean || clean.length < 2) continue;
-                    var low = clean.toLowerCase();
-                    if (seen.has(low)) continue;
-                    seen.add(low);
-
-                    var wKey = this.normalizeCacheKey(clean, true);
-                    if (this.memoryBufferCache.has(wKey) || this.prefetchInFlight.has(wKey)) continue;
-
-                    var existingDb = await dbGetTtsCache(wKey);
-                    if (existingDb && existingDb.wavBlob) {
-                        try {
-                            var ctx0 = this.ensureAudioContext();
-                            var buf0 = await ctx0.decodeAudioData(await existingDb.wavBlob.arrayBuffer());
-                            this.memoryBufferCache.set(wKey, buf0);
-                            continue;
-                        } catch (e0) {}
-                    }
-
-                    uniqueWords.push({ clean: clean, key: wKey });
-                    if (uniqueWords.length >= 12) break;
-                }
-
-                if (uniqueWords.length === 0) return;
-
-                uniqueWords.forEach(w => this.prefetchInFlight.add(w.key));
-
-                try {
-                    var cleanKey = String(apiKey).trim();
-                    var modelName = REST_TTS_MODEL_CANDIDATES[0];
-                    // TTSモデルが最も明確なポーズを入れる改行＋ダッシュ区切りで1回だけリクエスト
-                    var batchPrompt = uniqueWords.map(w => w.clean + ".").join("\n\n—\n\n");
+                for (var i = 0; i < CLOUD_TTS_WORD_VOICES.length; i++) {
+                    if (reqId !== this.currentRequestId) return;
+                    var voiceSpec = CLOUD_TTS_WORD_VOICES[i];
 
                     var payload = {
-                        contents: [{ role: "user", parts: [{ text: batchPrompt }] }],
-                        generationConfig: {
-                            responseModalities: ["AUDIO"],
-                            speechConfig: {
-                                voiceConfig: {
-                                    prebuiltVoiceConfig: { voiceName: "Puck" }
-                                }
-                            }
+                        input: { text: wordText },
+                        voice: {
+                            languageCode: voiceSpec.languageCode,
+                            name: voiceSpec.name
+                        },
+                        audioConfig: {
+                            audioEncoding: "LINEAR16",
+                            sampleRateHertz: 24000
                         }
                     };
 
-                    var url = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(modelName) + ':generateContent?key=' + encodeURIComponent(cleanKey);
-                    var res = await fetch(url, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify(payload)
-                    });
-                    if (!res.ok) return;
+                    try {
+                        var res = await fetch(url, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify(payload),
+                            signal: abortCtrl.signal
+                        });
 
-                    var data = await res.json();
-                    var parts = (data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) || [];
-                    var audioPart = parts.find(function(p) { return p.inlineData && p.inlineData.data; });
-                    if (!audioPart) return;
-
-                    var mimeType = audioPart.inlineData.mimeType || 'audio/L16;rate=24000';
-                    var rateMatch = mimeType.match(/rate=(\d+)/);
-                    var sampleRate = rateMatch ? parseInt(rateMatch[1], 10) : 24000;
-
-                    var pcmBuf = base64ToArrayBuffer(audioPart.inlineData.data);
-                    var fullPcm16 = new Int16Array(pcmBuf);
-                    if (fullPcm16.length === 0) return;
-
-                    var segments = this.detectSpeechSegments(fullPcm16, sampleRate, uniqueWords.length);
-                    if (segments.length !== uniqueWords.length) return;
-
-                    var ctx = this.ensureAudioContext();
-                    var padSamples = Math.floor(sampleRate * 0.055); // 前後55msの自然な余白
-
-                    for (var idx = 0; idx < uniqueWords.length; idx++) {
-                        var item = uniqueWords[idx];
-                        var seg = segments[idx];
-                        var sStart = Math.max(0, seg.start - padSamples);
-                        var sEnd = Math.min(fullPcm16.length, seg.end + padSamples);
-                        if (sEnd <= sStart) continue;
-
-                        var wordPcm16 = fullPcm16.slice(sStart, sEnd);
-                        var audioBuf = ctx.createBuffer(1, wordPcm16.length, sampleRate);
-                        var chData = audioBuf.getChannelData(0);
-                        for (var s = 0; s < wordPcm16.length; s++) {
-                            chData[s] = wordPcm16[s] / 32768.0;
+                        if (!res.ok) {
+                            var errText = await res.text();
+                            throw new Error('Cloud TTS (' + voiceSpec.name + ') HTTP ' + res.status + ': ' + errText);
                         }
-                        this.memoryBufferCache.set(item.key, audioBuf);
 
-                        var wavBlob = pcmToWav(wordPcm16, sampleRate);
-                        await dbPutTtsCache(item.key, wavBlob, true);
+                        var data = await res.json();
+                        if (!data.audioContent) {
+                            throw new Error('Cloud TTS 音声データが空です');
+                        }
+
+                        if (reqId !== this.currentRequestId) return;
+
+                        var wavBuf = base64ToArrayBuffer(data.audioContent);
+                        var wavBlob = new Blob([wavBuf], { type: 'audio/wav' });
+
+                        var ctx = this.ensureAudioContext();
+                        var decodedBuf = await ctx.decodeAudioData(wavBuf.slice(0));
+                        if (reqId !== this.currentRequestId) return;
+
+                        this.memoryBufferCache.set(cacheKey, decodedBuf);
+                        this.playAudioBufferDirect(decodedBuf, reqId);
+
+                        await dbPutTtsCache(cacheKey, wavBlob, true);
+                        return;
+                    } catch (err) {
+                        if (err && err.name === 'AbortError') throw err;
+                        lastErr = err;
                     }
-                } catch (e) {
-                } finally {
-                    uniqueWords.forEach(w => this.prefetchInFlight.delete(w.key));
                 }
+
+                throw lastErr || new Error('Google Cloud TTS での単語音声生成に失敗しました');
             }
 
             enqueuePcm16Chunk(pcm16, sampleRate, reqId, isFirstChunk) {
@@ -1188,11 +1013,6 @@
                     wordEl: wordEl
                 };
 
-                // 文節再生時は裏側で1リクエストバッチ結合生成＋無音分割して単語を一括キャッシュ
-                if (!isWord) {
-                    this.prefetchWordsInSentence(speechText);
-                }
-
                 // 1. L1 Memory AudioBuffer Cache (0ms / API課金なし)
                 if (this.memoryBufferCache.has(cacheKey)) {
                     var cachedBuf = this.memoryBufferCache.get(cacheKey);
@@ -1217,7 +1037,7 @@
                     } catch (decodeErr) {}
                 }
 
-                // 3. L3 Gemini REST SSE Streaming TTS (gemini-2.5-flash-preview-tts 優先)
+                // 3. L3 未キャッシュ時の音声合成
                 var apiKey = getApiKey();
                 if (!apiKey) {
                     this.stopPlayback();
@@ -1232,7 +1052,19 @@
 
                 try {
                     this.ensureAudioContext();
-                    await this.speakViaRestStreaming(apiKey, speechText, cacheKey, isWord, reqId);
+                    if (isWord) {
+                        // 単語は超高速・文字数課金のみの Google Cloud Text-to-Speech API を優先使用
+                        try {
+                            await this.speakWordViaCloudTts(apiKey, speechText, cacheKey, reqId);
+                        } catch (cloudErr) {
+                            if (cloudErr && cloudErr.name === 'AbortError') throw cloudErr;
+                            console.warn('[CloudTTS Word Fallback to Gemini]', cloudErr.message);
+                            await this.speakViaRestStreaming(apiKey, speechText, cacheKey, true, reqId);
+                        }
+                    } else {
+                        // 文節は Gemini 2.5 Flash Preview TTS (SSEストリーミング) で流暢に再生
+                        await this.speakViaRestStreaming(apiKey, speechText, cacheKey, false, reqId);
+                    }
                 } catch (err) {
                     if (err && err.name === 'AbortError') return;
                     if (reqId === this.currentRequestId) {
