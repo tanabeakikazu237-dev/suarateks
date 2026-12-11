@@ -73,7 +73,7 @@
 <body class="bg-slate-100 dark:bg-slate-900 text-slate-800 dark:text-slate-100 h-[100dvh] flex flex-col font-sans overflow-hidden">
 
     <!-- Toast Notification Container -->
-    <div id="toastContainer" class="fixed top-4 right-4 z-50 flex flex-col gap-2 pointer-events-none max-w-sm"></div>
+    <div id="toastContainer" class="fixed top-4 right-4 z-50 flex flex-col gap-2 pointer-events-none max-w-md"></div>
 
     <!-- Top Header -->
     <header class="bg-white dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 px-3 py-2 flex items-center justify-between shrink-0 gap-2 overflow-hidden">
@@ -83,9 +83,9 @@
             <span id="offlineBadge" class="hidden text-[9px] bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-200 px-1 py-0.5 rounded font-bold shrink-0"><i class="fa-solid fa-wifi-slash"></i> オフライン</span>
         </h1>
         <div class="flex items-center gap-1.5 shrink-0 min-w-0">
-            <span id="ttsStreamStatusBadge" class="hidden sm:inline-flex items-center gap-1 text-[9px] bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 px-2 py-0.5 rounded-full font-bold shrink-0 border border-emerald-200/60 dark:border-emerald-800/60">
-                <span id="ttsStreamDot" class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
-                <span id="ttsStreamLabel">Fast Stream Ready</span>
+            <span id="ttsStreamStatusBadge" class="hidden sm:inline-flex items-center gap-1 text-[9px] bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 px-2 py-0.5 rounded-full font-bold shrink-0 border border-emerald-200/60 dark:border-emerald-800/60 max-w-[240px]">
+                <span id="ttsStreamDot" class="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0"></span>
+                <span id="ttsStreamLabel" class="truncate">Fast Stream Ready</span>
             </span>
             <span id="activeSessionBadge" class="hidden text-[9px] bg-blue-50 text-blue-700 dark:bg-blue-950 dark:text-blue-300 px-2 py-0.5 rounded-full font-extrabold border border-blue-200/50 truncate max-w-[120px] sm:max-w-[180px]"></span>
             <button onclick="openModal('apiKeyModal')" class="px-2.5 py-1 bg-amber-100 hover:bg-amber-200 text-amber-900 rounded-lg text-xs font-bold transition flex items-center gap-1 shrink-0 whitespace-nowrap">
@@ -140,7 +140,7 @@
                 <div class="space-y-1 bg-slate-50 dark:bg-slate-900/60 p-1.5 rounded-lg border border-slate-200/60 dark:border-slate-700/60">
                     <div class="flex items-center justify-between text-[10px] font-bold text-slate-600 dark:text-slate-300">
                         <span><i class="fa-solid fa-bolt text-amber-500 mr-1"></i>高速SSE音声</span>
-                        <span class="text-emerald-600 font-extrabold">REST Stream (Puck)</span>
+                        <span id="ttsActiveModelLabel" class="text-emerald-600 font-extrabold truncate max-w-[140px]">3.8-flash-lite-tts</span>
                     </div>
                     <div class="flex items-center justify-between text-[9px] text-slate-400">
                         <span id="ttsCacheCountLabel">永続WAVキャッシュ: 計算中...</span>
@@ -332,7 +332,7 @@
                 <i class="fa-solid fa-triangle-exclamation mr-1 text-amber-600"></i> APIキー認証エラーです。Google AI Studioで新しいAPI Keyを取得・作成して貼り付けてください。
             </div>
             <p class="text-[10px] text-slate-400">Google AI Studio (https://aistudio.google.com/) で取得した API Key を入力してください</p>
-            <input type="password" id="apiKeyInput" placeholder="API Key (AQ... または AIza...)" class="w-full px-3 py-2 rounded border border-slate-300 dark:border-slate-600 text-xs dark:bg-slate-900 font-mono text-slate-800 dark:text-slate-100 focus:outline-none focus:border-red-500">
+            <input type="password" id="apiKeyInput" placeholder="API Key (AIza...)" class="w-full px-3 py-2 rounded border border-slate-300 dark:border-slate-600 text-xs dark:bg-slate-900 font-mono text-slate-800 dark:text-slate-100 focus:outline-none focus:border-red-500">
             <div class="flex justify-end gap-2">
                 <button onclick="closeModal('apiKeyModal')" class="px-3 py-1 text-xs text-slate-500 hover:text-slate-700">キャンセル</button>
                 <button onclick="saveApiKeyFromModal()" class="px-3 py-1 bg-red-600 hover:bg-red-700 text-white rounded text-xs font-bold">保存して再開</button>
@@ -347,17 +347,71 @@
         const STORE_NAME = 'sessions';
         const TTS_STORE_NAME = 'tts_audio_cache';
 
-        // SSEストリーミング対応の高速TTS候補モデル（思考ゼロで即座に音声チャンクを返す）
+        // 現行 TTS モデル優先順（低コスト・高速の Flash-Lite TTS を先頭に配置し、順次フォールバック）
         const STREAM_TTS_MODEL_CANDIDATES = [
-            "gemini-2.5-flash",
+            "gemini-3.8-flash-lite-tts",
+            "gemini-3.8-flash-tts",
             "gemini-2.5-flash-tts"
         ];
+
+        const TEXT_ANALYSIS_MODEL = "gemini-2.5-flash";
 
         const INDO_STOP_WORDS = new Set([
             'a','di','ke','dan','yang','ini','itu','ada','dari','pada','atau','untuk','agar','bisa','sudah',
             'saya','anda','mereka','kita','kami','dia','ia','ya','tidak','bukan','pula','lagi','juga','saja',
             'dengan','oleh','maka','kalau','sebab','karena','bahwa','saat','ketika','ada','adalah'
         ]);
+
+        // ---------- Detailed Error Parser ----------
+        function extractApiErrorDetail(status, rawBodyText, modelName) {
+            var code = status ? String(status) : 'NETWORK';
+            var apiStatus = '';
+            var apiMessage = '';
+
+            if (rawBodyText) {
+                try {
+                    var parsed = JSON.parse(rawBodyText);
+                    var errObj = Array.isArray(parsed) ? (parsed[0] && parsed[0].error) : parsed.error;
+                    if (errObj) {
+                        apiStatus = errObj.status || '';
+                        apiMessage = errObj.message || '';
+                    }
+                } catch (e) {
+                    apiMessage = String(rawBodyText).trim().slice(0, 240);
+                }
+            }
+
+            var modelTag = modelName ? ('[' + modelName + '] ') : '';
+            var statusTag = 'HTTP ' + code + (apiStatus ? (' (' + apiStatus + ')') : '');
+            var msgPart = apiMessage ? (': ' + apiMessage) : '';
+
+            return {
+                code: code,
+                apiStatus: apiStatus,
+                apiMessage: apiMessage,
+                summary: modelTag + statusTag + msgPart
+            };
+        }
+
+        function translateErrorMessage(rawMessage) {
+            var str = String(rawMessage || '').toLowerCase();
+            if (str.includes('prepayment credits are depleted') || str.includes('billing#prepay')) {
+                return '前払いクレジット不足: Google AI Studio でチャージしてください。(' + rawMessage + ')';
+            }
+            if (str.includes('spend cap breached') || str.includes('quota exceeded') || str.includes('resource_exhausted') || str.includes('429')) {
+                return '利用上限超過（Quota/429）: 時間をおいて再実行してください。(' + rawMessage + ')';
+            }
+            if (str.includes('invalid authentication credentials') || str.includes('api_key_invalid') || str.includes('unauthorized') || str.includes('401') || str.includes('permission_denied') || str.includes('403')) {
+                return 'API Key認証/権限エラー: キーとプロジェクト権限を確認してください。(' + rawMessage + ')';
+            }
+            if (str.includes('not found') || str.includes('404')) {
+                return 'モデルまたはエンドポイントが見つかりません（404）: ' + rawMessage;
+            }
+            if (str.includes('network') || str.includes('failed to fetch')) {
+                return '通信エラー: ネットワーク接続やCORS/AdBlockを確認してください。(' + rawMessage + ')';
+            }
+            return rawMessage;
+        }
 
         // ---------- IndexedDB Management (Sessions + Persistent TTS WAV Cache) ----------
         function openIndexedDB() {
@@ -539,20 +593,21 @@
             } catch (err) {}
         }
 
-        // ---------- REST SSE Streaming + Web Audio API TTS Engine (Zero Thinking & Stateless) ----------
+        // ---------- REST SSE Streaming + Web Audio API TTS Engine ----------
         class FastRestStreamingTTS {
             constructor() {
                 this.preferredModel = null;
                 this.audioCtx = null;
-                this.memoryBufferCache = new Map(); // L1 Cache: cacheKey -> AudioBuffer
+                this.memoryBufferCache = new Map();
 
                 this.activeSources = [];
                 this.nextPlayTime = 0;
                 this.currentRequestId = 0;
                 this.abortController = null;
+                this.fallbackToBrowserSpeech = true;
 
                 this.activeUi = {
-                    type: null,      // 'block' | 'word'
+                    type: null,
                     blockId: null,
                     wordEl: null
                 };
@@ -569,20 +624,33 @@
                 return this.audioCtx;
             }
 
-            updateStreamBadge(status) {
+            updateModelLabel(modelName) {
+                var el = document.getElementById('ttsActiveModelLabel');
+                if (el && modelName) el.textContent = modelName;
+            }
+
+            updateStreamBadge(status, customText) {
                 var dot = document.getElementById('ttsStreamDot');
                 var label = document.getElementById('ttsStreamLabel');
+                var badge = document.getElementById('ttsStreamStatusBadge');
                 if (!dot || !label) return;
 
                 if (status === 'streaming') {
-                    dot.className = 'w-1.5 h-1.5 rounded-full bg-amber-500 animate-ping';
-                    label.textContent = 'Streaming...';
+                    dot.className = 'w-1.5 h-1.5 rounded-full bg-amber-500 animate-ping shrink-0';
+                    label.textContent = customText || 'Streaming...';
+                    if (badge) badge.className = 'hidden sm:inline-flex items-center gap-1 text-[9px] bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 px-2 py-0.5 rounded-full font-bold shrink-0 border border-amber-200/60 dark:border-amber-800/60 max-w-[240px]';
                 } else if (status === 'playing') {
-                    dot.className = 'w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse';
-                    label.textContent = 'Playing';
+                    dot.className = 'w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse shrink-0';
+                    label.textContent = customText || 'Playing';
+                    if (badge) badge.className = 'hidden sm:inline-flex items-center gap-1 text-[9px] bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 px-2 py-0.5 rounded-full font-bold shrink-0 border border-emerald-200/60 dark:border-emerald-800/60 max-w-[240px]';
+                } else if (status === 'error') {
+                    dot.className = 'w-1.5 h-1.5 rounded-full bg-rose-500 shrink-0';
+                    label.textContent = customText || 'TTS Error';
+                    if (badge) badge.className = 'inline-flex items-center gap-1 text-[9px] bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 px-2 py-0.5 rounded-full font-bold shrink-0 border border-rose-200/60 dark:border-rose-800/60 max-w-[240px]';
                 } else {
-                    dot.className = 'w-1.5 h-1.5 rounded-full bg-emerald-500';
-                    label.textContent = 'Fast Stream Ready';
+                    dot.className = 'w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0';
+                    label.textContent = customText || 'Fast Stream Ready';
+                    if (badge) badge.className = 'hidden sm:inline-flex items-center gap-1 text-[9px] bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 px-2 py-0.5 rounded-full font-bold shrink-0 border border-emerald-200/60 dark:border-emerald-800/60 max-w-[240px]';
                 }
             }
 
@@ -592,6 +660,10 @@
                 if (this.abortController) {
                     try { this.abortController.abort(); } catch (e) {}
                     this.abortController = null;
+                }
+
+                if (window.speechSynthesis) {
+                    try { window.speechSynthesis.cancel(); } catch (e) {}
                 }
 
                 this.activeSources.forEach(src => {
@@ -607,7 +679,6 @@
                     this.activeUi.wordEl.classList.remove('word-loading', 'word-playing');
                 }
                 this.activeUi = { type: null, blockId: null, wordEl: null };
-                this.updateStreamBadge('ready');
             }
 
             normalizeCacheKey(text, isWord) {
@@ -624,6 +695,45 @@
                     clean = clean.replace(/^[.,!?;:"'()\[\]{}«»„“]+|[.,!?;:"'()\[\]{}«»„“]+$/g, '');
                 }
                 return clean;
+            }
+
+            speakWithBrowserFallback(speechText, reqId) {
+                if (!this.fallbackToBrowserSpeech || !window.speechSynthesis || typeof SpeechSynthesisUtterance === 'undefined') {
+                    return false;
+                }
+                try {
+                    var utter = new SpeechSynthesisUtterance(speechText);
+                    utter.lang = 'id-ID';
+                    utter.rate = window.speechRate || 0.85;
+
+                    this.updateStreamBadge('playing', 'Browser TTS');
+                    if (this.activeUi.type === 'block' && this.activeUi.blockId) {
+                        updateBlockToggleUI(this.activeUi.blockId, 'playing');
+                    }
+                    if (this.activeUi.wordEl) {
+                        this.activeUi.wordEl.classList.remove('word-loading');
+                        this.activeUi.wordEl.classList.add('word-playing');
+                    }
+
+                    utter.onend = () => {
+                        if (reqId === this.currentRequestId) {
+                            this.stopPlayback();
+                            this.updateStreamBadge('ready');
+                        }
+                    };
+                    utter.onerror = () => {
+                        if (reqId === this.currentRequestId) {
+                            this.stopPlayback();
+                            this.updateStreamBadge('ready');
+                        }
+                    };
+
+                    window.speechSynthesis.cancel();
+                    window.speechSynthesis.speak(utter);
+                    return true;
+                } catch (e) {
+                    return false;
+                }
             }
 
             enqueuePcmChunk(base64Data, sampleRate, state) {
@@ -679,13 +789,17 @@
 
                     if (state.requestId === this.currentRequestId && state.isStreamDone && this.activeSources.length === 0) {
                         this.stopPlayback();
+                        this.updateStreamBadge('ready');
                     }
                 };
             }
 
             async finalizeAndCacheStream(state) {
                 if (!state.pcmChunks || state.pcmChunks.length === 0) {
-                    if (this.activeSources.length === 0) this.stopPlayback();
+                    if (this.activeSources.length === 0) {
+                        this.stopPlayback();
+                        this.updateStreamBadge('ready');
+                    }
                     return;
                 }
 
@@ -733,6 +847,7 @@
                 source.onended = () => {
                     if (reqId === this.currentRequestId) {
                         this.stopPlayback();
+                        this.updateStreamBadge('ready');
                     }
                 };
                 source.start(0);
@@ -779,11 +894,22 @@
 
                 if (!res.ok) {
                     var errText = await res.text();
-                    throw new Error('SSE TTS (' + modelName + ') HTTP ' + res.status + ': ' + errText);
+                    var detail = extractApiErrorDetail(res.status, errText, modelName);
+                    console.error('[TTS HTTP Error]', {
+                        url: 'https://generativelanguage.googleapis.com/v1beta/models/' + modelName + ':streamGenerateContent?alt=sse',
+                        status: res.status,
+                        apiStatus: detail.apiStatus,
+                        apiMessage: detail.apiMessage,
+                        rawBody: errText
+                    });
+                    var httpErr = new Error(detail.summary);
+                    httpErr.status = res.status;
+                    httpErr.apiStatus = detail.apiStatus;
+                    throw httpErr;
                 }
 
                 if (!res.body) {
-                    throw new Error('ReadableStream が利用できないブラウザ環境です');
+                    throw new Error('[' + modelName + '] ReadableStream 非対応のブラウザ環境です');
                 }
 
                 var reader = res.body.getReader();
@@ -823,11 +949,12 @@
                                     }
                                 }
                             }
-                        } catch (parseErr) {}
+                        } catch (parseErr) {
+                            console.warn('[SSE JSON Parse Warning]', parseErr, jsonStr.slice(0, 120));
+                        }
                     }
                 }
 
-                // 残余バッファ処理
                 if (sseBuffer.trim().startsWith('data:')) {
                     var lastJson = sseBuffer.trim().slice(5).trim();
                     if (lastJson && lastJson !== '[DONE]') {
@@ -848,15 +975,17 @@
                 }
 
                 if (!state.hasStartedPlaying) {
-                    throw new Error('音声チャンクが返されませんでした (' + modelName + ')');
+                    throw new Error('[' + modelName + '] 200応答だが inlineData（音声チャンク）が含まれませんでした');
                 }
 
                 state.isStreamDone = true;
                 this.preferredModel = modelName;
+                this.updateModelLabel(modelName);
                 await this.finalizeAndCacheStream(state);
 
                 if (state.requestId === this.currentRequestId && this.activeSources.length === 0) {
                     this.stopPlayback();
+                    this.updateStreamBadge('ready');
                 }
             }
 
@@ -870,6 +999,7 @@
 
                 if (blockId && this.activeUi.type === 'block' && this.activeUi.blockId === blockId) {
                     this.stopPlayback();
+                    this.updateStreamBadge('ready');
                     return;
                 }
 
@@ -884,14 +1014,14 @@
                     wordEl: wordEl
                 };
 
-                // L1 Memory AudioBuffer Cache (0ms / API課金なし)
+                // L1 Memory AudioBuffer Cache
                 if (this.memoryBufferCache.has(cacheKey)) {
                     var cachedBuf = this.memoryBufferCache.get(cacheKey);
                     this.playAudioBufferDirect(cachedBuf, reqId);
                     return;
                 }
 
-                // L2 IndexedDB Persistent WAV Cache (API課金なし)
+                // L2 IndexedDB Persistent WAV Cache
                 var dbRecord = await dbGetTtsCache(cacheKey);
                 if (reqId !== this.currentRequestId) return;
 
@@ -905,13 +1035,16 @@
                         this.memoryBufferCache.set(cacheKey, decodedBuf);
                         this.playAudioBufferDirect(decodedBuf, reqId);
                         return;
-                    } catch (decodeErr) {}
+                    } catch (decodeErr) {
+                        console.warn('[WAV Cache Decode Error]', decodeErr);
+                    }
                 }
 
-                // L3 REST SSE Streaming TTS (Zero Thinking + Stateless)
+                // L3 REST SSE Streaming TTS
                 var apiKey = getApiKey();
                 if (!apiKey) {
                     this.stopPlayback();
+                    this.updateStreamBadge('error', 'No API Key');
                     openModal('apiKeyModal');
                     showToast('Gemini API Keyを設定してください', 'error');
                     return;
@@ -929,9 +1062,10 @@
                     ? [this.preferredModel].concat(STREAM_TTS_MODEL_CANDIDATES.filter(m => m !== this.preferredModel))
                     : STREAM_TTS_MODEL_CANDIDATES;
 
-                var lastErr = null;
+                var errors = [];
                 for (var i = 0; i < candidates.length; i++) {
                     if (reqId !== this.currentRequestId) return;
+                    var modelName = candidates[i];
                     var streamState = {
                         requestId: reqId,
                         cacheKey: cacheKey,
@@ -944,20 +1078,31 @@
                     this.nextPlayTime = 0;
 
                     try {
-                        await this.streamRestTtsWithModel(apiKey, candidates[i], speechText, streamState, signal);
+                        await this.streamRestTtsWithModel(apiKey, modelName, speechText, streamState, signal);
                         return;
                     } catch (err) {
                         if (err && err.name === 'AbortError') return;
-                        lastErr = err;
-                        if (this.preferredModel === candidates[i]) {
+                        errors.push(err && err.message ? err.message : ('[' + modelName + '] Unknown error'));
+                        if (this.preferredModel === modelName) {
                             this.preferredModel = null;
                         }
                     }
                 }
 
                 if (reqId === this.currentRequestId) {
-                    this.stopPlayback();
-                    showToast('音声生成エラー: ' + translateErrorMessage(lastErr ? lastErr.message : '失敗'), 'error');
+                    var combinedErr = errors.join(' / ');
+                    console.error('[All TTS Candidates Failed]', combinedErr);
+                    var firstCodeMatch = combinedErr.match(/HTTP\s+(\d+|NETWORK)/);
+                    var badgeErrText = firstCodeMatch ? ('ERR ' + firstCodeMatch[1]) : 'TTS Error';
+                    this.updateStreamBadge('error', badgeErrText);
+
+                    var usedFallback = this.speakWithBrowserFallback(speechText, reqId);
+                    if (usedFallback) {
+                        showToast('Gemini TTS失敗のためブラウザ音声に切替: ' + translateErrorMessage(combinedErr), 'error');
+                    } else {
+                        this.stopPlayback();
+                        showToast('音声生成エラー: ' + translateErrorMessage(combinedErr), 'error');
+                    }
                 }
             }
 
@@ -1038,23 +1183,6 @@
                 outputTokens: outputTokensEst,
                 isSafe: outputTokensEst < 6500
             };
-        }
-
-        function translateErrorMessage(rawMessage) {
-            var str = String(rawMessage || '').toLowerCase();
-            if (str.includes('prepayment credits are depleted') || str.includes('billing#prepay')) {
-                return 'API前払いクレジットが不足しています。Google AI Studioでチャージしてください。';
-            }
-            if (str.includes('spend cap breached') || str.includes('quota exceeded') || str.includes('resourcehasexhausted')) {
-                return 'API利用上限（Quota）に達しました。時間をおいて再実行してください。';
-            }
-            if (str.includes('invalid authentication credentials') || str.includes('api_key_invalid') || str.includes('unauthorized') || str.includes('401')) {
-                return 'API Key認証エラー（401）です。有効なGoogle AI Studioキーを設定してください。';
-            }
-            if (str.includes('network') || str.includes('failed to fetch')) {
-                return 'ネットワーク接続が不安定です。通信状況をご確認ください。';
-            }
-            return rawMessage;
         }
 
         function formatOutputFileName(baseName) {
@@ -1208,7 +1336,7 @@
 
             await window.apiRateTracker.guardRateLimit();
 
-            var modelName = 'gemini-2.5-flash';
+            var modelName = TEXT_ANALYSIS_MODEL;
             var url = 'https://generativelanguage.googleapis.com/v1beta/models/' + modelName + ':generateContent?key=' + encodeURIComponent(cleanKey);
 
             if (!payload.generationConfig) {
@@ -1216,6 +1344,7 @@
             }
 
             var response = null;
+            var lastDetail = null;
             var maxAttempts = 3;
             for (var attempt = 1; attempt <= maxAttempts; attempt++) {
                 try {
@@ -1226,33 +1355,34 @@
                     });
 
                     if (response.status === 429 || response.status === 503) {
+                        var retryBody = await response.text();
+                        lastDetail = extractApiErrorDetail(response.status, retryBody, modelName);
                         await sleep(attempt * 4000);
                         continue;
                     }
                     break;
                 } catch (netErr) {
+                    lastDetail = extractApiErrorDetail('NETWORK', netErr && netErr.message ? netErr.message : 'Failed to fetch', modelName);
                     if (attempt === maxAttempts) break;
                     await sleep(2000);
                 }
             }
 
             if (!response || !response.ok) {
-                var errDetail = response ? await response.text() : 'Network Error';
-                try {
-                    var parsed = JSON.parse(errDetail);
-                    if (parsed.error && parsed.error.message) errDetail = parsed.error.message;
-                } catch (e) {}
+                var errDetailText = response ? await response.text() : '';
+                var detail = response ? extractApiErrorDetail(response.status, errDetailText, modelName) : lastDetail;
+                console.error('[Text API Error]', detail);
 
-                if (!response || response.status === 401 || response.status === 403 || (errDetail && errDetail.toLowerCase().includes('key'))) {
+                if (!response || response.status === 401 || response.status === 403 || (detail.apiMessage && detail.apiMessage.toLowerCase().includes('api key'))) {
                     openModal('apiKeyModal', true);
-                    throw new Error('API Key認証エラー（401）です。有効なAPI Keyを設定してください。');
                 }
-                throw new Error(translateErrorMessage(errDetail));
+                throw new Error(translateErrorMessage(detail.summary));
             }
 
             var data = await response.json();
             if (data.error) {
-                throw new Error(translateErrorMessage(data.error.message));
+                var bodyErr = extractApiErrorDetail(data.error.code || 'API', JSON.stringify({ error: data.error }), modelName);
+                throw new Error(translateErrorMessage(bodyErr.summary));
             }
             return data;
         }
@@ -1634,6 +1764,7 @@
                     }
                 } catch (chunkErr) {
                     console.warn('[reanalyzeBlocksCore] Chunk error:', chunkErr);
+                    showToast('チャンク解析エラー: ' + translateErrorMessage(chunkErr.message), 'error');
                 }
 
                 chunkBlocks.forEach(function(cb) {
@@ -1802,6 +1933,7 @@
             if (clean && clean.length > 5) {
                 localStorage.setItem('suarateks_gemini_key', clean);
                 window.liveTtsEngine.stopPlayback();
+                window.liveTtsEngine.updateStreamBadge('ready');
                 showToast('API Keyを保存しました！', 'info');
                 closeModal('apiKeyModal');
             } else {
@@ -2361,87 +2493,6 @@
             var container = document.getElementById('toastContainer');
             if (!container) return;
             var toast = document.createElement('div');
-            toast.className = (type === 'error' ? 'bg-rose-600' : 'bg-slate-800') + ' text-white px-3.5 py-2.5 rounded-xl shadow-xl text-xs font-bold flex items-center justify-between gap-2 transition-all duration-300 pointer-events-auto border border-white/10';
+            toast.className = (type === 'error' ? 'bg-rose-600' : 'bg-slate-800') + ' text-white px-3.5 py-2.5 rounded-xl shadow-xl text-xs font-bold flex items-center justify-between gap-2 transition-all duration-300 pointer-events-auto border border-white/10 break-all';
             toast.innerHTML = '<span>' + escapeHtml(message) + '</span>';
-            container.appendChild(toast);
-            setTimeout(function() { if (toast.parentElement) toast.remove(); }, 4000);
-        }
-
-        function escapeHtml(str) {
-            if (!str) return '';
-            return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-        }
-
-        function switchMobileTab(tab) {
-            window.activeMobileTab = tab;
-            var panelSetup = document.getElementById('panelSetup');
-            var panelTranscript = document.getElementById('panelTranscript');
-
-            var btnSetup = document.getElementById('btnMobSetup');
-            var btnTranscript = document.getElementById('btnMobTranscript');
-            var btnVocab = document.getElementById('btnMobVocab');
-
-            [btnSetup, btnTranscript, btnVocab].forEach(function(b) {
-                if (b) b.className = "flex-1 py-1.5 text-center text-slate-600 dark:text-slate-400 font-bold";
-            });
-
-            if (window.innerWidth >= 768) {
-                if (panelSetup) panelSetup.style.display = 'flex';
-                if (panelTranscript) panelTranscript.style.display = 'flex';
-                return;
-            }
-
-            if (tab === 'setup') {
-                if (panelSetup) panelSetup.style.display = 'flex';
-                if (panelTranscript) panelTranscript.style.display = 'none';
-                if (btnSetup) btnSetup.className = "flex-1 py-1.5 text-center bg-white dark:bg-slate-700 rounded shadow-sm text-slate-800 dark:text-slate-100 font-extrabold";
-            } else {
-                if (panelSetup) panelSetup.style.display = 'none';
-                if (panelTranscript) panelTranscript.style.display = 'flex';
-                if (tab === 'transcript' && btnTranscript) btnTranscript.className = "flex-1 py-1.5 text-center bg-white dark:bg-slate-700 rounded shadow-sm text-slate-800 dark:text-slate-100 font-extrabold";
-                if (tab === 'vocab' && btnVocab) btnVocab.className = "flex-1 py-1.5 text-center bg-white dark:bg-slate-700 rounded shadow-sm text-slate-800 dark:text-slate-100 font-extrabold";
-                setStudioSubView(tab);
-            }
-        }
-
-        function setStudioSubView(subView) {
-            window.activeStudioSubView = subView;
-            var viewTranscript = document.getElementById('transcriptView');
-            var viewGrammar = document.getElementById('grammarView');
-            var viewVocab = document.getElementById('vocabView');
-
-            var btnTranscript = document.getElementById('navTabTranscript');
-            var btnGrammar = document.getElementById('navTabGrammar');
-            var btnVocab = document.getElementById('navTabVocab');
-
-            if (viewTranscript) viewTranscript.classList.add('hidden');
-            if (viewGrammar) viewGrammar.classList.add('hidden');
-            if (viewVocab) { viewVocab.classList.add('hidden'); viewVocab.classList.remove('flex'); }
-
-            [btnTranscript, btnGrammar, btnVocab].forEach(function(btn) {
-                if (btn) btn.className = "no-wrap-tab px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-200 transition flex items-center gap-1 shrink-0";
-            });
-
-            if (subView === 'transcript') {
-                if (viewTranscript) viewTranscript.classList.remove('hidden');
-                if (btnTranscript) btnTranscript.className = "no-wrap-tab px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-extrabold bg-red-600 text-white shadow-md transition flex items-center gap-1 shrink-0";
-            } else if (subView === 'grammar') {
-                if (viewGrammar) viewGrammar.classList.remove('hidden');
-                if (btnGrammar) btnGrammar.className = "no-wrap-tab px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-extrabold bg-red-600 text-white shadow-md transition flex items-center gap-1 shrink-0";
-                renderGrammarContainer();
-            } else if (subView === 'vocab') {
-                if (viewVocab) { viewVocab.classList.remove('hidden'); viewVocab.classList.add('flex'); }
-                if (btnVocab) btnVocab.className = "no-wrap-tab px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-extrabold bg-red-600 text-white shadow-md transition flex items-center gap-1 shrink-0";
-                renderVocabContainer();
-            }
-        }
-
-        document.addEventListener('DOMContentLoaded', function() {
-            setFontSize(20);
-            setSpeechRate(0.85);
-            loadHistoryFromStorage();
-            updateTtsCacheCountUI();
-        });
-    </script>
-</body>
-</html>
+            container.appendChild(toast
