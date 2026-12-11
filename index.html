@@ -925,7 +925,9 @@
                     if (chunk.done) break;
 
                     sseBuffer += decoder.decode(chunk.value, { stream: true });
-                    var lines = sseBuffer.split(/\r?\n/);
+                    var lines = sseBuffer.split(/
+?
+/);
                     sseBuffer = lines.pop() || '';
 
                     for (var i = 0; i < lines.length; i++) {
@@ -1258,11 +1260,15 @@
             }
 
             function fixStringControlChars(str) {
-                return str.replace(/"(?:[^"\\]|\\.)*"/g, function(m) {
-                    return m.replace(/[\r\n\t]/g, function(c) {
-                        if (c === '\r') return '';
-                        if (c === '\n') return '\\n';
-                        if (c === '\t') return '\\t';
+                return str.replace(/"(?:[^"\]|\.)*"/g, function(m) {
+                    return m.replace(/[
+
+	]/g, function(c) {
+                        if (c === '
+') return '';
+                        if (c === '
+') return '\n';
+                        if (c === '	') return '\t';
                         return c;
                     });
                 });
@@ -1277,7 +1283,7 @@
             var openQuotes = false, stack = [], repaired = '';
             for (var i = 0; i < noTrailingCommas.length; i++) {
                 var ch = noTrailingCommas[i], prevCh = i > 0 ? noTrailingCommas[i - 1] : '';
-                if (ch === '"' && prevCh !== '\\') openQuotes = !openQuotes;
+                if (ch === '"' && prevCh !== '\') openQuotes = !openQuotes;
                 if (!openQuotes) {
                     if (ch === '{' || ch === '[') stack.push(ch);
                     else if (ch === '}' || ch === ']') { if (stack.length > 0) stack.pop(); }
@@ -1525,10 +1531,15 @@
                     if (progressBar) progressBar.style.width = '20%';
                     if (progressPercent) progressPercent.textContent = '20%';
 
-                    var chunkingPrompt = 'You are an expert Indonesian-Japanese translator and linguist.\n' +
-                                         'I have a raw Indonesian transcript from an ASR tool (like Whisper). It might lack proper punctuation or sentence boundaries.\n' +
-                                         'Please reconstruct the text into meaningful sentence blocks (or logical chunks based on context) and provide the corresponding Japanese translation for each block.\n\n' +
-                                         'Input Text:\n' + rawText;
+                    var chunkingPrompt = 'You are an expert Indonesian-Japanese translator and linguist.
+' +
+                                         'I have a raw Indonesian transcript from an ASR tool (like Whisper). It might lack proper punctuation or sentence boundaries.
+' +
+                                         'Please reconstruct the text into meaningful sentence blocks (or logical chunks based on context) and provide the corresponding Japanese translation for each block.
+
+' +
+                                         'Input Text:
+' + rawText;
                     
                     var payload = {
                         contents: [{ parts: [{ text: chunkingPrompt }] }],
@@ -2495,4 +2506,85 @@
             var toast = document.createElement('div');
             toast.className = (type === 'error' ? 'bg-rose-600' : 'bg-slate-800') + ' text-white px-3.5 py-2.5 rounded-xl shadow-xl text-xs font-bold flex items-center justify-between gap-2 transition-all duration-300 pointer-events-auto border border-white/10 break-all';
             toast.innerHTML = '<span>' + escapeHtml(message) + '</span>';
-            container.appendChild(toast
+            container.appendChild(toast);
+            setTimeout(function() { if (toast.parentElement) toast.remove(); }, type === 'error' ? 7000 : 4000);
+        }
+
+        function escapeHtml(str) {
+            if (!str) return '';
+            return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+        }
+
+        function switchMobileTab(tab) {
+            window.activeMobileTab = tab;
+            var panelSetup = document.getElementById('panelSetup');
+            var panelTranscript = document.getElementById('panelTranscript');
+
+            var btnSetup = document.getElementById('btnMobSetup');
+            var btnTranscript = document.getElementById('btnMobTranscript');
+            var btnVocab = document.getElementById('btnMobVocab');
+
+            [btnSetup, btnTranscript, btnVocab].forEach(function(b) {
+                if (b) b.className = "flex-1 py-1.5 text-center text-slate-600 dark:text-slate-400 font-bold";
+            });
+
+            if (window.innerWidth >= 768) {
+                if (panelSetup) panelSetup.style.display = 'flex';
+                if (panelTranscript) panelTranscript.style.display = 'flex';
+                return;
+            }
+
+            if (tab === 'setup') {
+                if (panelSetup) panelSetup.style.display = 'flex';
+                if (panelTranscript) panelTranscript.style.display = 'none';
+                if (btnSetup) btnSetup.className = "flex-1 py-1.5 text-center bg-white dark:bg-slate-700 rounded shadow-sm text-slate-800 dark:text-slate-100 font-extrabold";
+            } else {
+                if (panelSetup) panelSetup.style.display = 'none';
+                if (panelTranscript) panelTranscript.style.display = 'flex';
+                if (tab === 'transcript' && btnTranscript) btnTranscript.className = "flex-1 py-1.5 text-center bg-white dark:bg-slate-700 rounded shadow-sm text-slate-800 dark:text-slate-100 font-extrabold";
+                if (tab === 'vocab' && btnVocab) btnVocab.className = "flex-1 py-1.5 text-center bg-white dark:bg-slate-700 rounded shadow-sm text-slate-800 dark:text-slate-100 font-extrabold";
+                setStudioSubView(tab);
+            }
+        }
+
+        function setStudioSubView(subView) {
+            window.activeStudioSubView = subView;
+            var viewTranscript = document.getElementById('transcriptView');
+            var viewGrammar = document.getElementById('grammarView');
+            var viewVocab = document.getElementById('vocabView');
+
+            var btnTranscript = document.getElementById('navTabTranscript');
+            var btnGrammar = document.getElementById('navTabGrammar');
+            var btnVocab = document.getElementById('navTabVocab');
+
+            if (viewTranscript) viewTranscript.classList.add('hidden');
+            if (viewGrammar) viewGrammar.classList.add('hidden');
+            if (viewVocab) { viewVocab.classList.add('hidden'); viewVocab.classList.remove('flex'); }
+
+            [btnTranscript, btnGrammar, btnVocab].forEach(function(btn) {
+                if (btn) btn.className = "no-wrap-tab px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-200 transition flex items-center gap-1 shrink-0";
+            });
+
+            if (subView === 'transcript') {
+                if (viewTranscript) viewTranscript.classList.remove('hidden');
+                if (btnTranscript) btnTranscript.className = "no-wrap-tab px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-extrabold bg-red-600 text-white shadow-md transition flex items-center gap-1 shrink-0";
+            } else if (subView === 'grammar') {
+                if (viewGrammar) viewGrammar.classList.remove('hidden');
+                if (btnGrammar) btnGrammar.className = "no-wrap-tab px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-extrabold bg-red-600 text-white shadow-md transition flex items-center gap-1 shrink-0";
+                renderGrammarContainer();
+            } else if (subView === 'vocab') {
+                if (viewVocab) { viewVocab.classList.remove('hidden'); viewVocab.classList.add('flex'); }
+                if (btnVocab) btnVocab.className = "no-wrap-tab px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-extrabold bg-red-600 text-white shadow-md transition flex items-center gap-1 shrink-0";
+                renderVocabContainer();
+            }
+        }
+
+        document.addEventListener('DOMContentLoaded', function() {
+            setFontSize(20);
+            setSpeechRate(0.85);
+            loadHistoryFromStorage();
+            updateTtsCacheCountUI();
+        });
+    </script>
+</body>
+</html>
