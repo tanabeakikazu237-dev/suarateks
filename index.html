@@ -73,7 +73,7 @@
 <body class="bg-slate-100 dark:bg-slate-900 text-slate-800 dark:text-slate-100 h-[100dvh] flex flex-col font-sans overflow-hidden">
 
     <!-- Toast Notification Container -->
-    <div id="toastContainer" class="fixed top-4 right-4 z-50 flex flex-col gap-2 pointer-events-none max-w-md"></div>
+    <div id="toastContainer" class="fixed top-4 right-4 z-50 flex flex-col gap-2 pointer-events-none max-w-sm"></div>
 
     <!-- Top Header -->
     <header class="bg-white dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 px-3 py-2 flex items-center justify-between shrink-0 gap-2 overflow-hidden">
@@ -83,9 +83,9 @@
             <span id="offlineBadge" class="hidden text-[9px] bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-200 px-1 py-0.5 rounded font-bold shrink-0"><i class="fa-solid fa-wifi-slash"></i> オフライン</span>
         </h1>
         <div class="flex items-center gap-1.5 shrink-0 min-w-0">
-            <span id="ttsStreamStatusBadge" class="hidden sm:inline-flex items-center gap-1 text-[9px] bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 px-2 py-0.5 rounded-full font-bold shrink-0 border border-emerald-200/60 dark:border-emerald-800/60 max-w-[240px]">
-                <span id="ttsStreamDot" class="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0"></span>
-                <span id="ttsStreamLabel" class="truncate">Fast Stream Ready</span>
+            <span id="liveWsStatusBadge" class="hidden sm:inline-flex items-center gap-1 text-[9px] bg-slate-100 dark:bg-slate-700 text-slate-500 dark:text-slate-300 px-2 py-0.5 rounded-full font-bold shrink-0">
+                <span id="liveWsDot" class="w-1.5 h-1.5 rounded-full bg-slate-400"></span>
+                <span id="liveWsLabel">Live Standby</span>
             </span>
             <span id="activeSessionBadge" class="hidden text-[9px] bg-blue-50 text-blue-700 dark:bg-blue-950 dark:text-blue-300 px-2 py-0.5 rounded-full font-extrabold border border-blue-200/50 truncate max-w-[120px] sm:max-w-[180px]"></span>
             <button onclick="openModal('apiKeyModal')" class="px-2.5 py-1 bg-amber-100 hover:bg-amber-200 text-amber-900 rounded-lg text-xs font-bold transition flex items-center gap-1 shrink-0 whitespace-nowrap">
@@ -139,8 +139,8 @@
 
                 <div class="space-y-1 bg-slate-50 dark:bg-slate-900/60 p-1.5 rounded-lg border border-slate-200/60 dark:border-slate-700/60">
                     <div class="flex items-center justify-between text-[10px] font-bold text-slate-600 dark:text-slate-300">
-                        <span><i class="fa-solid fa-bolt text-amber-500 mr-1"></i>高速SSE音声</span>
-                        <span id="ttsActiveModelLabel" class="text-emerald-600 font-extrabold truncate max-w-[140px]">3.8-flash-lite-tts</span>
+                        <span><i class="fa-solid fa-bolt text-amber-500 mr-1"></i>ストリーミングTTS</span>
+                        <span id="liveRotationStatusLabel" class="text-emerald-600 font-extrabold">Live (5回ごと更新)</span>
                     </div>
                     <div class="flex items-center justify-between text-[9px] text-slate-400">
                         <span id="ttsCacheCountLabel">永続WAVキャッシュ: 計算中...</span>
@@ -332,7 +332,7 @@
                 <i class="fa-solid fa-triangle-exclamation mr-1 text-amber-600"></i> APIキー認証エラーです。Google AI Studioで新しいAPI Keyを取得・作成して貼り付けてください。
             </div>
             <p class="text-[10px] text-slate-400">Google AI Studio (https://aistudio.google.com/) で取得した API Key を入力してください</p>
-            <input type="password" id="apiKeyInput" placeholder="API Key (AIza...)" class="w-full px-3 py-2 rounded border border-slate-300 dark:border-slate-600 text-xs dark:bg-slate-900 font-mono text-slate-800 dark:text-slate-100 focus:outline-none focus:border-red-500">
+            <input type="password" id="apiKeyInput" placeholder="API Key (AQ... または AIza...)" class="w-full px-3 py-2 rounded border border-slate-300 dark:border-slate-600 text-xs dark:bg-slate-900 font-mono text-slate-800 dark:text-slate-100 focus:outline-none focus:border-red-500">
             <div class="flex justify-end gap-2">
                 <button onclick="closeModal('apiKeyModal')" class="px-3 py-1 text-xs text-slate-500 hover:text-slate-700">キャンセル</button>
                 <button onclick="saveApiKeyFromModal()" class="px-3 py-1 bg-red-600 hover:bg-red-700 text-white rounded text-xs font-bold">保存して再開</button>
@@ -347,71 +347,27 @@
         const STORE_NAME = 'sessions';
         const TTS_STORE_NAME = 'tts_audio_cache';
 
-        // 現行 TTS モデル優先順（低コスト・高速の Flash-Lite TTS を先頭に配置し、順次フォールバック）
-        const STREAM_TTS_MODEL_CANDIDATES = [
-            "gemini-3.8-flash-lite-tts",
-            "gemini-3.8-flash-tts",
-            "gemini-2.5-flash-tts"
+        // Liveセッションの自動ローテーション上限（N回ごとに新しいセッションへ更新）
+        const MAX_SESSION_TURNS = 5;
+
+        // Live API candidate models ordered from newest to fallback
+        const LIVE_MODEL_CANDIDATES = [
+            "models/gemini-2.5-flash-native-audio-preview-12-2025",
+            "models/gemini-live-2.5-flash-preview",
+            "models/gemini-3.8-live",
+            "models/gemini-4-live"
         ];
 
-        const TEXT_ANALYSIS_MODEL = "gemini-2.5-flash";
+        const REST_TTS_MODEL_CANDIDATES = [
+            "gemini-2.5-flash",
+            "gemini-3.8-flash-tts"
+        ];
 
         const INDO_STOP_WORDS = new Set([
             'a','di','ke','dan','yang','ini','itu','ada','dari','pada','atau','untuk','agar','bisa','sudah',
             'saya','anda','mereka','kita','kami','dia','ia','ya','tidak','bukan','pula','lagi','juga','saja',
             'dengan','oleh','maka','kalau','sebab','karena','bahwa','saat','ketika','ada','adalah'
         ]);
-
-        // ---------- Detailed Error Parser ----------
-        function extractApiErrorDetail(status, rawBodyText, modelName) {
-            var code = status ? String(status) : 'NETWORK';
-            var apiStatus = '';
-            var apiMessage = '';
-
-            if (rawBodyText) {
-                try {
-                    var parsed = JSON.parse(rawBodyText);
-                    var errObj = Array.isArray(parsed) ? (parsed[0] && parsed[0].error) : parsed.error;
-                    if (errObj) {
-                        apiStatus = errObj.status || '';
-                        apiMessage = errObj.message || '';
-                    }
-                } catch (e) {
-                    apiMessage = String(rawBodyText).trim().slice(0, 240);
-                }
-            }
-
-            var modelTag = modelName ? ('[' + modelName + '] ') : '';
-            var statusTag = 'HTTP ' + code + (apiStatus ? (' (' + apiStatus + ')') : '');
-            var msgPart = apiMessage ? (': ' + apiMessage) : '';
-
-            return {
-                code: code,
-                apiStatus: apiStatus,
-                apiMessage: apiMessage,
-                summary: modelTag + statusTag + msgPart
-            };
-        }
-
-        function translateErrorMessage(rawMessage) {
-            var str = String(rawMessage || '').toLowerCase();
-            if (str.includes('prepayment credits are depleted') || str.includes('billing#prepay')) {
-                return '前払いクレジット不足: Google AI Studio でチャージしてください。(' + rawMessage + ')';
-            }
-            if (str.includes('spend cap breached') || str.includes('quota exceeded') || str.includes('resource_exhausted') || str.includes('429')) {
-                return '利用上限超過（Quota/429）: 時間をおいて再実行してください。(' + rawMessage + ')';
-            }
-            if (str.includes('invalid authentication credentials') || str.includes('api_key_invalid') || str.includes('unauthorized') || str.includes('401') || str.includes('permission_denied') || str.includes('403')) {
-                return 'API Key認証/権限エラー: キーとプロジェクト権限を確認してください。(' + rawMessage + ')';
-            }
-            if (str.includes('not found') || str.includes('404')) {
-                return 'モデルまたはエンドポイントが見つかりません（404）: ' + rawMessage;
-            }
-            if (str.includes('network') || str.includes('failed to fetch')) {
-                return '通信エラー: ネットワーク接続やCORS/AdBlockを確認してください。(' + rawMessage + ')';
-            }
-            return rawMessage;
-        }
 
         // ---------- IndexedDB Management (Sessions + Persistent TTS WAV Cache) ----------
         function openIndexedDB() {
@@ -593,24 +549,45 @@
             } catch (err) {}
         }
 
-        // ---------- REST SSE Streaming + Web Audio API TTS Engine ----------
-        class FastRestStreamingTTS {
-            constructor() {
+        // ---------- Gemini Multimodal Live API + Web Audio API Streaming TTS Engine ----------
+        class GeminiLiveStreamingTTS {
+            constructor(maxSessionTurns) {
+                this.maxSessionTurns = typeof maxSessionTurns === 'number' && maxSessionTurns > 0
+                    ? maxSessionTurns
+                    : MAX_SESSION_TURNS;
+
+                this.ws = null;
+                this.isSetupComplete = false;
+                this.setupPromise = null;
+                this.idleTimer = null;
+                this.IDLE_TIMEOUT_MS = 60000;
                 this.preferredModel = null;
+
+                // セッションローテーション用カウンタ・フラグ
+                this.sessionTurnCount = 0;
+                this.rotationPendingAfterPlayback = false;
+
                 this.audioCtx = null;
-                this.memoryBufferCache = new Map();
+                this.memoryBufferCache = new Map(); // L1 Cache: cacheKey -> AudioBuffer
 
                 this.activeSources = [];
                 this.nextPlayTime = 0;
                 this.currentRequestId = 0;
-                this.abortController = null;
-                this.fallbackToBrowserSpeech = true;
+                this.currentStreamState = null;
 
                 this.activeUi = {
-                    type: null,
+                    type: null,      // 'block' | 'word'
                     blockId: null,
                     wordEl: null
                 };
+            }
+
+            setMaxSessionTurns(n) {
+                var parsed = parseInt(n, 10);
+                if (!isNaN(parsed) && parsed >= 1) {
+                    this.maxSessionTurns = parsed;
+                    updateLiveRotationStatusUI();
+                }
             }
 
             ensureAudioContext() {
@@ -624,47 +601,54 @@
                 return this.audioCtx;
             }
 
-            updateModelLabel(modelName) {
-                var el = document.getElementById('ttsActiveModelLabel');
-                if (el && modelName) el.textContent = modelName;
-            }
-
-            updateStreamBadge(status, customText) {
-                var dot = document.getElementById('ttsStreamDot');
-                var label = document.getElementById('ttsStreamLabel');
-                var badge = document.getElementById('ttsStreamStatusBadge');
+            updateWsBadge(status) {
+                var dot = document.getElementById('liveWsDot');
+                var label = document.getElementById('liveWsLabel');
                 if (!dot || !label) return;
 
-                if (status === 'streaming') {
-                    dot.className = 'w-1.5 h-1.5 rounded-full bg-amber-500 animate-ping shrink-0';
-                    label.textContent = customText || 'Streaming...';
-                    if (badge) badge.className = 'hidden sm:inline-flex items-center gap-1 text-[9px] bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 px-2 py-0.5 rounded-full font-bold shrink-0 border border-amber-200/60 dark:border-amber-800/60 max-w-[240px]';
-                } else if (status === 'playing') {
-                    dot.className = 'w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse shrink-0';
-                    label.textContent = customText || 'Playing';
-                    if (badge) badge.className = 'hidden sm:inline-flex items-center gap-1 text-[9px] bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 px-2 py-0.5 rounded-full font-bold shrink-0 border border-emerald-200/60 dark:border-emerald-800/60 max-w-[240px]';
-                } else if (status === 'error') {
-                    dot.className = 'w-1.5 h-1.5 rounded-full bg-rose-500 shrink-0';
-                    label.textContent = customText || 'TTS Error';
-                    if (badge) badge.className = 'inline-flex items-center gap-1 text-[9px] bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 px-2 py-0.5 rounded-full font-bold shrink-0 border border-rose-200/60 dark:border-rose-800/60 max-w-[240px]';
+                if (status === 'connected') {
+                    dot.className = 'w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse';
+                    label.textContent = 'Live (' + this.sessionTurnCount + '/' + this.maxSessionTurns + ')';
+                } else if (status === 'connecting') {
+                    dot.className = 'w-1.5 h-1.5 rounded-full bg-amber-500 animate-ping';
+                    label.textContent = 'Connecting...';
                 } else {
-                    dot.className = 'w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0';
-                    label.textContent = customText || 'Fast Stream Ready';
-                    if (badge) badge.className = 'hidden sm:inline-flex items-center gap-1 text-[9px] bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 px-2 py-0.5 rounded-full font-bold shrink-0 border border-emerald-200/60 dark:border-emerald-800/60 max-w-[240px]';
+                    dot.className = 'w-1.5 h-1.5 rounded-full bg-slate-400';
+                    label.textContent = 'Live Standby';
+                }
+            }
+
+            resetIdleTimer() {
+                if (this.idleTimer) clearTimeout(this.idleTimer);
+                this.idleTimer = setTimeout(() => {
+                    this.closeWebSocket();
+                }, this.IDLE_TIMEOUT_MS);
+            }
+
+            closeWebSocket() {
+                if (this.idleTimer) clearTimeout(this.idleTimer);
+                if (this.ws) {
+                    try { this.ws.close(); } catch (e) {}
+                    this.ws = null;
+                }
+                this.isSetupComplete = false;
+                this.setupPromise = null;
+                this.sessionTurnCount = 0;
+                this.rotationPendingAfterPlayback = false;
+                this.updateWsBadge('disconnected');
+            }
+
+            // 再生終了時、ローテーション予約が入っていれば安全にセッションを更新する
+            checkDeferredRotation() {
+                if (this.rotationPendingAfterPlayback && this.activeSources.length === 0 && !this.currentStreamState) {
+                    this.rotationPendingAfterPlayback = false;
+                    this.closeWebSocket();
                 }
             }
 
             stopPlayback() {
                 this.currentRequestId++;
-
-                if (this.abortController) {
-                    try { this.abortController.abort(); } catch (e) {}
-                    this.abortController = null;
-                }
-
-                if (window.speechSynthesis) {
-                    try { window.speechSynthesis.cancel(); } catch (e) {}
-                }
+                this.currentStreamState = null;
 
                 this.activeSources.forEach(src => {
                     try { src.stop(); src.disconnect(); } catch (e) {}
@@ -679,6 +663,8 @@
                     this.activeUi.wordEl.classList.remove('word-loading', 'word-playing');
                 }
                 this.activeUi = { type: null, blockId: null, wordEl: null };
+
+                this.checkDeferredRotation();
             }
 
             normalizeCacheKey(text, isWord) {
@@ -697,46 +683,186 @@
                 return clean;
             }
 
-            speakWithBrowserFallback(speechText, reqId) {
-                if (!this.fallbackToBrowserSpeech || !window.speechSynthesis || typeof SpeechSynthesisUtterance === 'undefined') {
-                    return false;
+            tryConnectWithModel(apiKey, modelName) {
+                return new Promise((resolve, reject) => {
+                    var wsUrl = 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=' + encodeURIComponent(apiKey);
+                    var ws;
+                    try {
+                        ws = new WebSocket(wsUrl);
+                    } catch (e) {
+                        reject(e);
+                        return;
+                    }
+
+                    var settled = false;
+                    var timeoutId = setTimeout(() => {
+                        if (!settled) {
+                            settled = true;
+                            try { ws.close(); } catch (e) {}
+                            reject(new Error('Live API接続がタイムアウトしました (' + modelName + ')'));
+                        }
+                    }, 8000);
+
+                    ws.onopen = () => {
+                        var setupMsg = {
+                            setup: {
+                                model: modelName,
+                                generationConfig: {
+                                    responseModalities: ["AUDIO"],
+                                    speechConfig: {
+                                        voiceConfig: {
+                                            prebuiltVoiceConfig: {
+                                                voiceName: "Puck"
+                                            }
+                                        }
+                                    }
+                                },
+                                systemInstruction: {
+                                    parts: [{
+                                        text: "You are a pure Text-to-Speech engine for Indonesian language learning. Read the exact Indonesian text provided by the user aloud clearly and naturally. Do NOT reply, do NOT translate, do NOT explain, and do NOT add any extra words."
+                                    }]
+                                }
+                            }
+                        };
+                        ws.send(JSON.stringify(setupMsg));
+                    };
+
+                    ws.onmessage = async (event) => {
+                        try {
+                            var rawData = event.data;
+                            if (rawData instanceof Blob) {
+                                rawData = await rawData.text();
+                            }
+                            var msg = JSON.parse(rawData);
+
+                            if (msg.setupComplete && !settled) {
+                                settled = true;
+                                clearTimeout(timeoutId);
+                                this.ws = ws;
+                                this.preferredModel = modelName;
+                                this.isSetupComplete = true;
+                                this.setupPromise = null;
+                                this.sessionTurnCount = 0;
+                                this.rotationPendingAfterPlayback = false;
+                                this.updateWsBadge('connected');
+                                this.resetIdleTimer();
+
+                                ws.onmessage = async (ev2) => {
+                                    try {
+                                        var d2 = ev2.data instanceof Blob ? await ev2.data.text() : ev2.data;
+                                        var m2 = JSON.parse(d2);
+                                        if (m2.serverContent) {
+                                            this.handleServerContent(m2.serverContent);
+                                        }
+                                    } catch (e2) {}
+                                };
+
+                                ws.onerror = () => {
+                                    this.closeWebSocket();
+                                };
+
+                                ws.onclose = () => {
+                                    this.ws = null;
+                                    this.isSetupComplete = false;
+                                    this.setupPromise = null;
+                                    this.sessionTurnCount = 0;
+                                    this.rotationPendingAfterPlayback = false;
+                                    this.updateWsBadge('disconnected');
+                                };
+
+                                resolve();
+                                return;
+                            }
+                        } catch (parseErr) {}
+                    };
+
+                    ws.onerror = () => {
+                        if (!settled) {
+                            settled = true;
+                            clearTimeout(timeoutId);
+                            reject(new Error('Live API WebSocket接続エラー (' + modelName + ')'));
+                        }
+                    };
+
+                    ws.onclose = (ev) => {
+                        if (!settled) {
+                            settled = true;
+                            clearTimeout(timeoutId);
+                            var reasonText = ev.reason ? String(ev.reason) : '理由なし';
+                            reject(new Error('Live API接続が切断されました (Model: ' + modelName + ', Code: ' + ev.code + ', Reason: ' + reasonText + ')'));
+                        }
+                    };
+                });
+            }
+
+            async connectLiveSession(apiKey) {
+                // 上限回数に達している場合は、新規接続前に既存セッションを確実にクローズしてローテーション
+                if (this.ws && this.sessionTurnCount >= this.maxSessionTurns) {
+                    this.closeWebSocket();
                 }
-                try {
-                    var utter = new SpeechSynthesisUtterance(speechText);
-                    utter.lang = 'id-ID';
-                    utter.rate = window.speechRate || 0.85;
 
-                    this.updateStreamBadge('playing', 'Browser TTS');
-                    if (this.activeUi.type === 'block' && this.activeUi.blockId) {
-                        updateBlockToggleUI(this.activeUi.blockId, 'playing');
-                    }
-                    if (this.activeUi.wordEl) {
-                        this.activeUi.wordEl.classList.remove('word-loading');
-                        this.activeUi.wordEl.classList.add('word-playing');
-                    }
+                if (this.ws && this.ws.readyState === WebSocket.OPEN && this.isSetupComplete) {
+                    this.resetIdleTimer();
+                    return;
+                }
 
-                    utter.onend = () => {
-                        if (reqId === this.currentRequestId) {
-                            this.stopPlayback();
-                            this.updateStreamBadge('ready');
+                if (this.ws && this.ws.readyState !== WebSocket.OPEN) {
+                    this.closeWebSocket();
+                }
+
+                if (this.setupPromise) {
+                    return this.setupPromise;
+                }
+
+                this.updateWsBadge('connecting');
+
+                var candidates = this.preferredModel
+                    ? [this.preferredModel].concat(LIVE_MODEL_CANDIDATES.filter(m => m !== this.preferredModel))
+                    : LIVE_MODEL_CANDIDATES;
+
+                this.setupPromise = (async () => {
+                    var lastErr = null;
+                    for (var i = 0; i < candidates.length; i++) {
+                        try {
+                            await this.tryConnectWithModel(apiKey, candidates[i]);
+                            return;
+                        } catch (err) {
+                            lastErr = err;
+                            if (this.preferredModel === candidates[i]) {
+                                this.preferredModel = null;
+                            }
                         }
-                    };
-                    utter.onerror = () => {
-                        if (reqId === this.currentRequestId) {
-                            this.stopPlayback();
-                            this.updateStreamBadge('ready');
-                        }
-                    };
+                    }
+                    this.setupPromise = null;
+                    this.updateWsBadge('disconnected');
+                    throw lastErr || new Error('利用可能なLive APIモデルに接続できませんでした');
+                })();
 
-                    window.speechSynthesis.cancel();
-                    window.speechSynthesis.speak(utter);
-                    return true;
-                } catch (e) {
-                    return false;
+                return this.setupPromise;
+            }
+
+            handleServerContent(serverContent) {
+                var state = this.currentStreamState;
+                if (!state || state.requestId !== this.currentRequestId) return;
+
+                this.resetIdleTimer();
+
+                if (serverContent.modelTurn && Array.isArray(serverContent.modelTurn.parts)) {
+                    for (var i = 0; i < serverContent.modelTurn.parts.length; i++) {
+                        var part = serverContent.modelTurn.parts[i];
+                        if (part.inlineData && part.inlineData.data) {
+                            this.enqueuePcmChunk(part.inlineData.data, state);
+                        }
+                    }
+                }
+
+                if (serverContent.turnComplete) {
+                    state.isTurnComplete = true;
+                    this.finalizeAndCacheStream(state);
                 }
             }
 
-            enqueuePcmChunk(base64Data, sampleRate, state) {
+            enqueuePcmChunk(base64Data, state) {
                 if (state.requestId !== this.currentRequestId) return;
 
                 var ctx = this.ensureAudioContext();
@@ -745,11 +871,9 @@
                 if (pcm16.length === 0) return;
 
                 state.pcmChunks.push(pcm16);
-                state.sampleRate = sampleRate || state.sampleRate || 24000;
 
                 if (!state.hasStartedPlaying) {
                     state.hasStartedPlaying = true;
-                    this.updateStreamBadge('playing');
                     if (this.activeUi.type === 'block' && this.activeUi.blockId) {
                         updateBlockToggleUI(this.activeUi.blockId, 'playing');
                     }
@@ -759,8 +883,8 @@
                     }
                 }
 
-                var rateHz = state.sampleRate;
-                var audioBuffer = ctx.createBuffer(1, pcm16.length, rateHz);
+                var sampleRate = 24000;
+                var audioBuffer = ctx.createBuffer(1, pcm16.length, sampleRate);
                 var channelData = audioBuffer.getChannelData(0);
                 for (var i = 0; i < pcm16.length; i++) {
                     channelData[i] = pcm16[i] / 32768.0;
@@ -768,8 +892,8 @@
 
                 var source = ctx.createBufferSource();
                 source.buffer = audioBuffer;
-                var playbackSpeed = window.speechRate || 0.85;
-                source.playbackRate.value = playbackSpeed;
+                var rate = window.speechRate || 0.85;
+                source.playbackRate.value = rate;
                 source.connect(ctx.destination);
 
                 var now = ctx.currentTime;
@@ -778,7 +902,7 @@
                 }
                 source.start(this.nextPlayTime);
 
-                var effectiveDuration = audioBuffer.duration / playbackSpeed;
+                var effectiveDuration = audioBuffer.duration / rate;
                 this.nextPlayTime += effectiveDuration;
 
                 this.activeSources.push(source);
@@ -787,23 +911,21 @@
                     var idx = this.activeSources.indexOf(source);
                     if (idx > -1) this.activeSources.splice(idx, 1);
 
-                    if (state.requestId === this.currentRequestId && state.isStreamDone && this.activeSources.length === 0) {
+                    if (state.requestId === this.currentRequestId && state.isTurnComplete && this.activeSources.length === 0) {
                         this.stopPlayback();
-                        this.updateStreamBadge('ready');
                     }
                 };
             }
 
             async finalizeAndCacheStream(state) {
                 if (!state.pcmChunks || state.pcmChunks.length === 0) {
-                    if (this.activeSources.length === 0) {
-                        this.stopPlayback();
-                        this.updateStreamBadge('ready');
+                    if (state.requestId === this.currentRequestId) {
+                        this.currentStreamState = null;
                     }
+                    if (this.activeSources.length === 0) this.stopPlayback();
                     return;
                 }
 
-                var sampleRate = state.sampleRate || 24000;
                 var totalSamples = 0;
                 state.pcmChunks.forEach(c => totalSamples += c.length);
                 var mergedPcm16 = new Int16Array(totalSamples);
@@ -814,22 +936,26 @@
                 });
 
                 var ctx = this.ensureAudioContext();
-                var fullBuffer = ctx.createBuffer(1, mergedPcm16.length, sampleRate);
+                var fullBuffer = ctx.createBuffer(1, mergedPcm16.length, 24000);
                 var channelData = fullBuffer.getChannelData(0);
                 for (var i = 0; i < mergedPcm16.length; i++) {
                     channelData[i] = mergedPcm16[i] / 32768.0;
                 }
                 this.memoryBufferCache.set(state.cacheKey, fullBuffer);
 
-                var wavBlob = pcmToWav(mergedPcm16, sampleRate);
+                var wavBlob = pcmToWav(mergedPcm16, 24000);
                 await dbPutTtsCache(state.cacheKey, wavBlob, state.isWord);
+
+                if (state.requestId === this.currentRequestId) {
+                    this.currentStreamState = null;
+                    this.checkDeferredRotation();
+                }
             }
 
             playAudioBufferDirect(audioBuffer, reqId) {
                 if (reqId !== this.currentRequestId) return;
                 var ctx = this.ensureAudioContext();
 
-                this.updateStreamBadge('playing');
                 if (this.activeUi.type === 'block' && this.activeUi.blockId) {
                     updateBlockToggleUI(this.activeUi.blockId, 'playing');
                 }
@@ -847,146 +973,83 @@
                 source.onended = () => {
                     if (reqId === this.currentRequestId) {
                         this.stopPlayback();
-                        this.updateStreamBadge('ready');
                     }
                 };
                 source.start(0);
             }
 
-            async streamRestTtsWithModel(apiKey, modelName, speechText, state, signal) {
+            async speakViaRestFallback(apiKey, speechText, cacheKey, isWord, reqId) {
                 var cleanKey = String(apiKey || '').trim();
-                var url = 'https://generativelanguage.googleapis.com/v1beta/models/' +
-                          encodeURIComponent(modelName) +
-                          ':streamGenerateContent?alt=sse&key=' +
-                          encodeURIComponent(cleanKey);
+                var lastErr = null;
 
-                var payload = {
-                    systemInstruction: {
-                        parts: [{
-                            text: "Read the user's Indonesian text aloud naturally and clearly. Output audio only. Do not reply, translate, or add words."
-                        }]
-                    },
-                    contents: [{
-                        role: "user",
-                        parts: [{ text: speechText }]
-                    }],
-                    generationConfig: {
-                        responseModalities: ["AUDIO"],
-                        speechConfig: {
-                            voiceConfig: {
-                                prebuiltVoiceConfig: {
-                                    voiceName: "Puck"
-                                }
-                            }
-                        },
-                        thinkingConfig: {
-                            thinkingBudget: 0
-                        }
-                    }
-                };
+                for (var m = 0; m < REST_TTS_MODEL_CANDIDATES.length; m++) {
+                    if (reqId !== this.currentRequestId) return;
+                    var modelName = REST_TTS_MODEL_CANDIDATES[m];
+                    var url = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(modelName) + ':generateContent?key=' + encodeURIComponent(cleanKey);
 
-                var res = await fetch(url, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(payload),
-                    signal: signal
-                });
-
-                if (!res.ok) {
-                    var errText = await res.text();
-                    var detail = extractApiErrorDetail(res.status, errText, modelName);
-                    console.error('[TTS HTTP Error]', {
-                        url: 'https://generativelanguage.googleapis.com/v1beta/models/' + modelName + ':streamGenerateContent?alt=sse',
-                        status: res.status,
-                        apiStatus: detail.apiStatus,
-                        apiMessage: detail.apiMessage,
-                        rawBody: errText
-                    });
-                    var httpErr = new Error(detail.summary);
-                    httpErr.status = res.status;
-                    httpErr.apiStatus = detail.apiStatus;
-                    throw httpErr;
-                }
-
-                if (!res.body) {
-                    throw new Error('[' + modelName + '] ReadableStream 非対応のブラウザ環境です');
-                }
-
-                var reader = res.body.getReader();
-                var decoder = new TextDecoder('utf-8');
-                var sseBuffer = '';
-
-                while (true) {
-                    var chunk = await reader.read();
-                    if (state.requestId !== this.currentRequestId) {
-                        try { reader.cancel(); } catch (e) {}
-                        return;
-                    }
-                    if (chunk.done) break;
-
-                    sseBuffer += decoder.decode(chunk.value, { stream: true });
-                    var lines = sseBuffer.split(/\r?\n/);
-                    sseBuffer = lines.pop() || '';
-
-                    for (var i = 0; i < lines.length; i++) {
-                        var line = lines[i].trim();
-                        if (!line.startsWith('data:')) continue;
-                        var jsonStr = line.slice(5).trim();
-                        if (!jsonStr || jsonStr === '[DONE]') continue;
-
-                        try {
-                            var parsed = JSON.parse(jsonStr);
-                            var candidates = parsed.candidates || [];
-                            for (var c = 0; c < candidates.length; c++) {
-                                var parts = (candidates[c].content && candidates[c].content.parts) || [];
-                                for (var p = 0; p < parts.length; p++) {
-                                    var inline = parts[p].inlineData;
-                                    if (inline && inline.data) {
-                                        var mime = inline.mimeType || 'audio/L16;rate=24000';
-                                        var rateMatch = mime.match(/rate=(\d+)/);
-                                        var rate = rateMatch ? parseInt(rateMatch[1], 10) : 24000;
-                                        this.enqueuePcmChunk(inline.data, rate, state);
+                    var payload = {
+                        contents: [{
+                            role: "user",
+                            parts: [{
+                                text: "Read the following Indonesian text aloud clearly and naturally. Do not add any extra words:\n" + speechText
+                            }]
+                        }],
+                        generationConfig: {
+                            responseModalities: ["AUDIO"],
+                            speechConfig: {
+                                voiceConfig: {
+                                    prebuiltVoiceConfig: {
+                                        voiceName: "Puck"
                                     }
                                 }
                             }
-                        } catch (parseErr) {
-                            console.warn('[SSE JSON Parse Warning]', parseErr, jsonStr.slice(0, 120));
                         }
+                    };
+
+                    try {
+                        await window.apiRateTracker.guardRateLimit();
+                        var res = await fetch(url, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify(payload)
+                        });
+                        if (!res.ok) {
+                            var errBody = await res.text();
+                            throw new Error('REST TTS (' + modelName + ') HTTP ' + res.status + ': ' + errBody);
+                        }
+                        var data = await res.json();
+                        var parts = (data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) || [];
+                        var audioPart = parts.find(function(p) { return p.inlineData && p.inlineData.data; });
+                        if (!audioPart) {
+                            throw new Error('REST TTS (' + modelName + ') に音声データが含まれていません');
+                        }
+
+                        var mimeType = audioPart.inlineData.mimeType || 'audio/L16;rate=24000';
+                        var rateMatch = mimeType.match(/rate=(\d+)/);
+                        var sampleRate = rateMatch ? parseInt(rateMatch[1], 10) : 24000;
+
+                        var pcmBuffer = base64ToArrayBuffer(audioPart.inlineData.data);
+                        var pcm16 = new Int16Array(pcmBuffer);
+                        var wavBlob = pcmToWav(pcm16, sampleRate);
+
+                        if (reqId !== this.currentRequestId) return;
+
+                        await dbPutTtsCache(cacheKey, wavBlob, isWord);
+
+                        var ctx = this.ensureAudioContext();
+                        var arrayBuf = await wavBlob.arrayBuffer();
+                        var decodedBuf = await ctx.decodeAudioData(arrayBuf);
+                        if (reqId !== this.currentRequestId) return;
+
+                        this.memoryBufferCache.set(cacheKey, decodedBuf);
+                        this.playAudioBufferDirect(decodedBuf, reqId);
+                        return;
+                    } catch (err) {
+                        lastErr = err;
                     }
                 }
 
-                if (sseBuffer.trim().startsWith('data:')) {
-                    var lastJson = sseBuffer.trim().slice(5).trim();
-                    if (lastJson && lastJson !== '[DONE]') {
-                        try {
-                            var lastParsed = JSON.parse(lastJson);
-                            var lastParts = (lastParsed.candidates && lastParsed.candidates[0] && lastParsed.candidates[0].content && lastParsed.candidates[0].content.parts) || [];
-                            for (var lp = 0; lp < lastParts.length; lp++) {
-                                var lastInline = lastParts[lp].inlineData;
-                                if (lastInline && lastInline.data) {
-                                    var lMime = lastInline.mimeType || 'audio/L16;rate=24000';
-                                    var lRateMatch = lMime.match(/rate=(\d+)/);
-                                    var lRate = lRateMatch ? parseInt(lRateMatch[1], 10) : 24000;
-                                    this.enqueuePcmChunk(lastInline.data, lRate, state);
-                                }
-                            }
-                        } catch (e) {}
-                    }
-                }
-
-                if (!state.hasStartedPlaying) {
-                    throw new Error('[' + modelName + '] 200応答だが inlineData（音声チャンク）が含まれませんでした');
-                }
-
-                state.isStreamDone = true;
-                this.preferredModel = modelName;
-                this.updateModelLabel(modelName);
-                await this.finalizeAndCacheStream(state);
-
-                if (state.requestId === this.currentRequestId && this.activeSources.length === 0) {
-                    this.stopPlayback();
-                    this.updateStreamBadge('ready');
-                }
+                throw lastErr || new Error('音声生成フォールバックに失敗しました');
             }
 
             async speak(text, options) {
@@ -999,7 +1062,6 @@
 
                 if (blockId && this.activeUi.type === 'block' && this.activeUi.blockId === blockId) {
                     this.stopPlayback();
-                    this.updateStreamBadge('ready');
                     return;
                 }
 
@@ -1014,14 +1076,14 @@
                     wordEl: wordEl
                 };
 
-                // L1 Memory AudioBuffer Cache
+                // L1 Memory AudioBuffer Cache (0ms / API課金なし)
                 if (this.memoryBufferCache.has(cacheKey)) {
                     var cachedBuf = this.memoryBufferCache.get(cacheKey);
                     this.playAudioBufferDirect(cachedBuf, reqId);
                     return;
                 }
 
-                // L2 IndexedDB Persistent WAV Cache
+                // L2 IndexedDB Persistent WAV Cache (API課金なし)
                 var dbRecord = await dbGetTtsCache(cacheKey);
                 if (reqId !== this.currentRequestId) return;
 
@@ -1035,73 +1097,67 @@
                         this.memoryBufferCache.set(cacheKey, decodedBuf);
                         this.playAudioBufferDirect(decodedBuf, reqId);
                         return;
-                    } catch (decodeErr) {
-                        console.warn('[WAV Cache Decode Error]', decodeErr);
-                    }
+                    } catch (decodeErr) {}
                 }
 
-                // L3 REST SSE Streaming TTS
+                // L3 Gemini Multimodal Live API Real-Time Streaming（未キャッシュ時のみ）
                 var apiKey = getApiKey();
                 if (!apiKey) {
                     this.stopPlayback();
-                    this.updateStreamBadge('error', 'No API Key');
                     openModal('apiKeyModal');
                     showToast('Gemini API Keyを設定してください', 'error');
                     return;
                 }
 
-                this.updateStreamBadge('streaming');
                 if (blockId) updateBlockToggleUI(blockId, 'loading');
                 if (wordEl) wordEl.classList.add('word-loading');
 
-                this.ensureAudioContext();
-                this.abortController = new AbortController();
-                var signal = this.abortController.signal;
-
-                var candidates = this.preferredModel
-                    ? [this.preferredModel].concat(STREAM_TTS_MODEL_CANDIDATES.filter(m => m !== this.preferredModel))
-                    : STREAM_TTS_MODEL_CANDIDATES;
-
-                var errors = [];
-                for (var i = 0; i < candidates.length; i++) {
+                try {
+                    this.ensureAudioContext();
+                    await this.connectLiveSession(apiKey);
                     if (reqId !== this.currentRequestId) return;
-                    var modelName = candidates[i];
-                    var streamState = {
+
+                    this.currentStreamState = {
                         requestId: reqId,
                         cacheKey: cacheKey,
                         isWord: isWord,
-                        sampleRate: 24000,
                         pcmChunks: [],
                         hasStartedPlaying: false,
-                        isStreamDone: false
+                        isTurnComplete: false
                     };
                     this.nextPlayTime = 0;
 
-                    try {
-                        await this.streamRestTtsWithModel(apiKey, modelName, speechText, streamState, signal);
-                        return;
-                    } catch (err) {
-                        if (err && err.name === 'AbortError') return;
-                        errors.push(err && err.message ? err.message : ('[' + modelName + '] Unknown error'));
-                        if (this.preferredModel === modelName) {
-                            this.preferredModel = null;
+                    var clientContentMsg = {
+                        clientContent: {
+                            turns: [{
+                                role: "user",
+                                parts: [{ text: speechText }]
+                            }],
+                            turnComplete: true
                         }
+                    };
+
+                    this.ws.send(JSON.stringify(clientContentMsg));
+
+                    // このセッションでの送信回数をインクリメント
+                    this.sessionTurnCount++;
+                    this.updateWsBadge('connected');
+
+                    // N回（MAX_SESSION_TURNS）に達したら、再生完了後に次セッションへローテーション予約
+                    if (this.sessionTurnCount >= this.maxSessionTurns) {
+                        this.rotationPendingAfterPlayback = true;
                     }
-                }
-
-                if (reqId === this.currentRequestId) {
-                    var combinedErr = errors.join(' / ');
-                    console.error('[All TTS Candidates Failed]', combinedErr);
-                    var firstCodeMatch = combinedErr.match(/HTTP\s+(\d+|NETWORK)/);
-                    var badgeErrText = firstCodeMatch ? ('ERR ' + firstCodeMatch[1]) : 'TTS Error';
-                    this.updateStreamBadge('error', badgeErrText);
-
-                    var usedFallback = this.speakWithBrowserFallback(speechText, reqId);
-                    if (usedFallback) {
-                        showToast('Gemini TTS失敗のためブラウザ音声に切替: ' + translateErrorMessage(combinedErr), 'error');
-                    } else {
-                        this.stopPlayback();
-                        showToast('音声生成エラー: ' + translateErrorMessage(combinedErr), 'error');
+                } catch (err) {
+                    console.warn('[LiveTTS] Live WebSocket unavailable, trying REST TTS fallback:', err);
+                    if (reqId === this.currentRequestId) {
+                        try {
+                            await this.speakViaRestFallback(apiKey, speechText, cacheKey, isWord, reqId);
+                        } catch (fallbackErr) {
+                            if (reqId === this.currentRequestId) {
+                                this.stopPlayback();
+                                showToast('音声生成エラー: ' + translateErrorMessage(fallbackErr.message), 'error');
+                            }
+                        }
                     }
                 }
             }
@@ -1115,7 +1171,303 @@
             }
         }
 
-        window.liveTtsEngine = new FastRestStreamingTTS();
+        window.liveTtsEngine = new GeminiLiveStreamingTTS(MAX_SESSION_TURNS);
+
+        function updateLiveRotationStatusUI() {
+            var el = document.getElementById('liveRotationStatusLabel');
+            if (el && window.liveTtsEngine) {
+                el.textContent = 'Live (' + window.liveTtsEngine.maxSessionTurns + '回ごと更新)';
+            }
+        }
+
+        // ---------- Detailed Error Diagnostics & Live API Setup Stabilization ----------
+        (function enhanceLiveTtsDiagnostics() {
+            var engine = window.liveTtsEngine;
+            if (!engine) return;
+
+            engine.lastDiagnostics = [];
+
+            engine.recordDiagnostic = function(entry) {
+                var fullEntry = Object.assign({
+                    at: new Date().toISOString(),
+                    online: navigator.onLine
+                }, entry);
+                this.lastDiagnostics.push(fullEntry);
+                if (this.lastDiagnostics.length > 30) {
+                    this.lastDiagnostics.shift();
+                }
+                return fullEntry;
+            };
+
+            engine.buildSetupMessage = function(modelName, includeVoiceConfig) {
+                var genConfig = {
+                    responseModalities: ["AUDIO"]
+                };
+                if (includeVoiceConfig) {
+                    genConfig.speechConfig = {
+                        voiceConfig: {
+                            prebuiltVoiceConfig: {
+                                voiceName: "Puck"
+                            }
+                        }
+                    };
+                }
+                return {
+                    setup: {
+                        model: modelName,
+                        generationConfig: genConfig,
+                        systemInstruction: {
+                            parts: [{
+                                text: "You are a pure Text-to-Speech engine for Indonesian language learning. Read the exact Indonesian text provided by the user aloud clearly and naturally. Do NOT reply, do NOT translate, do NOT explain, and do NOT add any extra words."
+                            }]
+                        }
+                    }
+                };
+            };
+
+            engine.tryConnectWithModelConfig = function(apiKey, modelName, includeVoiceConfig) {
+                var self = this;
+                return new Promise(function(resolve, reject) {
+                    var startedAt = Date.now();
+                    var variantLabel = includeVoiceConfig ? 'with-speechConfig(Puck)' : 'audio-only(no-speechConfig)';
+                    var wsUrl = 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=' + encodeURIComponent(apiKey);
+                    var ws;
+                    var lastServerMessage = null;
+
+                    try {
+                        ws = new WebSocket(wsUrl);
+                    } catch (e) {
+                        var ctorDiag = self.recordDiagnostic({
+                            model: modelName,
+                            variant: variantLabel,
+                            stage: 'WebSocket_ctor',
+                            error: e && e.message ? e.message : String(e),
+                            elapsedMs: Date.now() - startedAt
+                        });
+                        reject(new Error('[' + modelName + ' / ' + variantLabel + '] WebSocket生成失敗: ' + ctorDiag.error));
+                        return;
+                    }
+
+                    var settled = false;
+                    var timeoutId = setTimeout(function() {
+                        if (!settled) {
+                            settled = true;
+                            try { ws.close(1000, 'client-timeout'); } catch (e) {}
+                            var diag = self.recordDiagnostic({
+                                model: modelName,
+                                variant: variantLabel,
+                                stage: 'setup_timeout',
+                                lastServerMessage: lastServerMessage,
+                                elapsedMs: Date.now() - startedAt
+                            });
+                            reject(new Error('[' + modelName + ' / ' + variantLabel + '] setupComplete待ちタイムアウト (' + diag.elapsedMs + 'ms, lastMsg=' + JSON.stringify(lastServerMessage) + ')'));
+                        }
+                    }, 8000);
+
+                    ws.onopen = function() {
+                        var setupMsg = self.buildSetupMessage(modelName, includeVoiceConfig);
+                        self.recordDiagnostic({
+                            model: modelName,
+                            variant: variantLabel,
+                            stage: 'ws_open_sent_setup',
+                            elapsedMs: Date.now() - startedAt
+                        });
+                        ws.send(JSON.stringify(setupMsg));
+                    };
+
+                    ws.onmessage = async function(event) {
+                        try {
+                            var rawData = event.data instanceof Blob ? await event.data.text() : event.data;
+                            var msg;
+                            try {
+                                msg = JSON.parse(rawData);
+                            } catch (jsonErr) {
+                                msg = { rawText: String(rawData).slice(0, 500) };
+                            }
+                            lastServerMessage = msg;
+
+                            if (msg.error) {
+                                self.recordDiagnostic({
+                                    model: modelName,
+                                    variant: variantLabel,
+                                    stage: 'server_error_payload',
+                                    serverError: msg.error,
+                                    elapsedMs: Date.now() - startedAt
+                                });
+                            }
+
+                            if (msg.setupComplete && !settled) {
+                                settled = true;
+                                clearTimeout(timeoutId);
+                                self.ws = ws;
+                                self.preferredModel = modelName;
+                                self.preferredVoiceConfig = includeVoiceConfig;
+                                self.isSetupComplete = true;
+                                self.setupPromise = null;
+                                self.sessionTurnCount = 0;
+                                self.rotationPendingAfterPlayback = false;
+                                self.updateWsBadge('connected');
+                                self.resetIdleTimer();
+
+                                self.recordDiagnostic({
+                                    model: modelName,
+                                    variant: variantLabel,
+                                    stage: 'setup_complete',
+                                    elapsedMs: Date.now() - startedAt
+                                });
+
+                                ws.onmessage = async function(ev2) {
+                                    try {
+                                        var d2 = ev2.data instanceof Blob ? await ev2.data.text() : ev2.data;
+                                        var m2 = JSON.parse(d2);
+                                        if (m2.error) {
+                                            console.error('[LiveTTS] Runtime server error:', m2.error);
+                                            showToast('Liveサーバーエラー: ' + (m2.error.message || JSON.stringify(m2.error)), 'error');
+                                        }
+                                        if (m2.serverContent) {
+                                            self.handleServerContent(m2.serverContent);
+                                        }
+                                    } catch (e2) {
+                                        console.error('[LiveTTS] Runtime message parse error:', e2);
+                                    }
+                                };
+
+                                ws.onerror = function(errEv) {
+                                    console.error('[LiveTTS] Active WebSocket error event:', {
+                                        model: modelName,
+                                        variant: variantLabel,
+                                        readyState: ws.readyState,
+                                        event: errEv
+                                    });
+                                    self.closeWebSocket();
+                                };
+
+                                ws.onclose = function(ev2) {
+                                    var decodedReason2 = '';
+                                    try { decodedReason2 = decodeURIComponent(ev2.reason || ''); } catch (rErr) { decodedReason2 = ev2.reason || ''; }
+                                    console.warn('[LiveTTS] Active WebSocket closed:', {
+                                        model: modelName,
+                                        variant: variantLabel,
+                                        code: ev2.code,
+                                        reason: decodedReason2,
+                                        wasClean: ev2.wasClean
+                                    });
+                                    self.ws = null;
+                                    self.isSetupComplete = false;
+                                    self.setupPromise = null;
+                                    self.sessionTurnCount = 0;
+                                    self.rotationPendingAfterPlayback = false;
+                                    self.updateWsBadge('disconnected');
+                                };
+
+                                resolve();
+                                return;
+                            }
+                        } catch (parseErr) {
+                            console.error('[LiveTTS] onmessage handler exception:', parseErr);
+                        }
+                    };
+
+                    ws.onerror = function(errEv) {
+                        if (!settled) {
+                            settled = true;
+                            clearTimeout(timeoutId);
+                            var diag = self.recordDiagnostic({
+                                model: modelName,
+                                variant: variantLabel,
+                                stage: 'ws_error_before_setup',
+                                readyState: ws.readyState,
+                                lastServerMessage: lastServerMessage,
+                                elapsedMs: Date.now() - startedAt
+                            });
+                            reject(new Error('[' + modelName + ' / ' + variantLabel + '] ws.onerror発生 (readyState=' + ws.readyState + ', lastMsg=' + JSON.stringify(lastServerMessage) + ', ' + diag.elapsedMs + 'ms)'));
+                        }
+                    };
+
+                    ws.onclose = function(ev) {
+                        if (!settled) {
+                            settled = true;
+                            clearTimeout(timeoutId);
+                            var reasonStr = '';
+                            try { reasonStr = decodeURIComponent(ev.reason || ''); } catch (e) { reasonStr = ev.reason || ''; }
+                            var diag = self.recordDiagnostic({
+                                model: modelName,
+                                variant: variantLabel,
+                                stage: 'ws_close_before_setup',
+                                code: ev.code,
+                                reason: reasonStr || '(empty reason)',
+                                wasClean: ev.wasClean,
+                                lastServerMessage: lastServerMessage,
+                                elapsedMs: Date.now() - startedAt
+                            });
+                            reject(new Error('[' + modelName + ' / ' + variantLabel + '] 切断 Code=' + ev.code + ', Reason="' + (reasonStr || '(空)') + '", Clean=' + ev.wasClean + ', ServerMsg=' + JSON.stringify(lastServerMessage)));
+                        }
+                    };
+                });
+            };
+
+            engine.tryConnectWithModel = function(apiKey, modelName) {
+                var self = this;
+                return (async function() {
+                    try {
+                        await self.tryConnectWithModelConfig(apiKey, modelName, true);
+                    } catch (errWithVoice) {
+                        try {
+                            await self.tryConnectWithModelConfig(apiKey, modelName, false);
+                        } catch (errWithoutVoice) {
+                            throw new Error(errWithVoice.message + ' || [no-speechConfig] ' + errWithoutVoice.message);
+                        }
+                    }
+                })();
+            };
+
+            engine.connectLiveSession = async function(apiKey) {
+                if (this.ws && this.sessionTurnCount >= this.maxSessionTurns) {
+                    this.closeWebSocket();
+                }
+
+                if (this.ws && this.ws.readyState === WebSocket.OPEN && this.isSetupComplete) {
+                    this.resetIdleTimer();
+                    return;
+                }
+
+                if (this.setupPromise) {
+                    return this.setupPromise;
+                }
+
+                this.updateWsBadge('connecting');
+                this.lastDiagnostics = [];
+
+                var candidates = this.preferredModel
+                    ? [this.preferredModel].concat(LIVE_MODEL_CANDIDATES.filter(function(m) { return m !== this.preferredModel; }.bind(this)))
+                    : LIVE_MODEL_CANDIDATES;
+
+                var self = this;
+                this.setupPromise = (async function() {
+                    var attemptErrors = [];
+                    for (var i = 0; i < candidates.length; i++) {
+                        try {
+                            await self.tryConnectWithModel(apiKey, candidates[i]);
+                            return;
+                        } catch (err) {
+                            attemptErrors.push(err.message);
+                        }
+                    }
+                    self.setupPromise = null;
+                    self.updateWsBadge('disconnected');
+
+                    var detailSummary = attemptErrors.join(' \n ');
+                    console.group('[LiveTTS] 全Liveモデル接続失敗の詳細診断');
+                    console.error(detailSummary);
+                    console.table(self.lastDiagnostics);
+                    console.groupEnd();
+
+                    throw new Error('Live接続失敗（全' + candidates.length + '候補）: ' + attemptErrors.join(' / '));
+                })();
+
+                return this.setupPromise;
+            };
+        })();
 
         // ---------- Network & App State ----------
         window.addEventListener('online', updateOnlineStatus);
@@ -1183,6 +1535,23 @@
                 outputTokens: outputTokensEst,
                 isSafe: outputTokensEst < 6500
             };
+        }
+
+        function translateErrorMessage(rawMessage) {
+            var str = String(rawMessage || '').toLowerCase();
+            if (str.includes('prepayment credits are depleted') || str.includes('billing#prepay')) {
+                return 'API前払いクレジットが不足しています。Google AI Studioでチャージしてください。';
+            }
+            if (str.includes('spend cap breached') || str.includes('quota exceeded') || str.includes('resourcehasexhausted')) {
+                return 'API利用上限（Quota）に達しました。時間をおいて再実行してください。';
+            }
+            if (str.includes('invalid authentication credentials') || str.includes('api_key_invalid') || str.includes('unauthorized') || str.includes('401')) {
+                return 'API Key認証エラー（401）です。有効なGoogle AI Studioキーを設定してください。';
+            }
+            if (str.includes('network') || str.includes('failed to fetch')) {
+                return 'ネットワーク接続が不安定です。通信状況をご確認ください。';
+            }
+            return rawMessage;
         }
 
         function formatOutputFileName(baseName) {
@@ -1336,7 +1705,7 @@
 
             await window.apiRateTracker.guardRateLimit();
 
-            var modelName = TEXT_ANALYSIS_MODEL;
+            var modelName = 'gemini-2.5-flash';
             var url = 'https://generativelanguage.googleapis.com/v1beta/models/' + modelName + ':generateContent?key=' + encodeURIComponent(cleanKey);
 
             if (!payload.generationConfig) {
@@ -1344,7 +1713,6 @@
             }
 
             var response = null;
-            var lastDetail = null;
             var maxAttempts = 3;
             for (var attempt = 1; attempt <= maxAttempts; attempt++) {
                 try {
@@ -1355,34 +1723,33 @@
                     });
 
                     if (response.status === 429 || response.status === 503) {
-                        var retryBody = await response.text();
-                        lastDetail = extractApiErrorDetail(response.status, retryBody, modelName);
                         await sleep(attempt * 4000);
                         continue;
                     }
                     break;
                 } catch (netErr) {
-                    lastDetail = extractApiErrorDetail('NETWORK', netErr && netErr.message ? netErr.message : 'Failed to fetch', modelName);
                     if (attempt === maxAttempts) break;
                     await sleep(2000);
                 }
             }
 
             if (!response || !response.ok) {
-                var errDetailText = response ? await response.text() : '';
-                var detail = response ? extractApiErrorDetail(response.status, errDetailText, modelName) : lastDetail;
-                console.error('[Text API Error]', detail);
+                var errDetail = response ? await response.text() : 'Network Error';
+                try {
+                    var parsed = JSON.parse(errDetail);
+                    if (parsed.error && parsed.error.message) errDetail = parsed.error.message;
+                } catch (e) {}
 
-                if (!response || response.status === 401 || response.status === 403 || (detail.apiMessage && detail.apiMessage.toLowerCase().includes('api key'))) {
+                if (!response || response.status === 401 || response.status === 403 || (errDetail && errDetail.toLowerCase().includes('key'))) {
                     openModal('apiKeyModal', true);
+                    throw new Error('API Key認証エラー（401）です。有効なAPI Keyを設定してください。');
                 }
-                throw new Error(translateErrorMessage(detail.summary));
+                throw new Error(translateErrorMessage(errDetail));
             }
 
             var data = await response.json();
             if (data.error) {
-                var bodyErr = extractApiErrorDetail(data.error.code || 'API', JSON.stringify({ error: data.error }), modelName);
-                throw new Error(translateErrorMessage(bodyErr.summary));
+                throw new Error(translateErrorMessage(data.error.message));
             }
             return data;
         }
@@ -1764,7 +2131,6 @@
                     }
                 } catch (chunkErr) {
                     console.warn('[reanalyzeBlocksCore] Chunk error:', chunkErr);
-                    showToast('チャンク解析エラー: ' + translateErrorMessage(chunkErr.message), 'error');
                 }
 
                 chunkBlocks.forEach(function(cb) {
@@ -1932,8 +2298,7 @@
             var clean = String(input ? input.value : '').trim().replace(/^["']|["']$/g, '');
             if (clean && clean.length > 5) {
                 localStorage.setItem('suarateks_gemini_key', clean);
-                window.liveTtsEngine.stopPlayback();
-                window.liveTtsEngine.updateStreamBadge('ready');
+                window.liveTtsEngine.closeWebSocket();
                 showToast('API Keyを保存しました！', 'info');
                 closeModal('apiKeyModal');
             } else {
@@ -1941,7 +2306,7 @@
             }
         }
 
-        // ---------- High-Speed Stream TTS Trigger Functions ----------
+        // ---------- High-Speed Live TTS Trigger Functions ----------
         function speakSentenceLiveTTS(textToSpeak, blockId) {
             window.liveTtsEngine.speak(textToSpeak, {
                 isWord: false,
@@ -1966,7 +2331,7 @@
         function updateBlockToggleUI(blockId, state) {
             var btn = document.getElementById('btn-toggle-' + blockId);
             if (!btn) return;
-            if (state === 'loading') btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin text-amber-500"></i><span>生成中</span>';
+            if (state === 'loading') btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin text-amber-500"></i><span>接続中</span>';
             else if (state === 'playing') btn.innerHTML = '<i class="fa-solid fa-stop text-red-500"></i><span>停止</span>';
             else btn.innerHTML = '<i class="fa-solid fa-play text-[10px]"></i><span>ナレーション再生</span>';
         }
@@ -2493,10 +2858,10 @@
             var container = document.getElementById('toastContainer');
             if (!container) return;
             var toast = document.createElement('div');
-            toast.className = (type === 'error' ? 'bg-rose-600' : 'bg-slate-800') + ' text-white px-3.5 py-2.5 rounded-xl shadow-xl text-xs font-bold flex items-center justify-between gap-2 transition-all duration-300 pointer-events-auto border border-white/10 break-all';
+            toast.className = (type === 'error' ? 'bg-rose-600' : 'bg-slate-800') + ' text-white px-3.5 py-2.5 rounded-xl shadow-xl text-xs font-bold flex items-center justify-between gap-2 transition-all duration-300 pointer-events-auto border border-white/10';
             toast.innerHTML = '<span>' + escapeHtml(message) + '</span>';
             container.appendChild(toast);
-            setTimeout(function() { if (toast.parentElement) toast.remove(); }, type === 'error' ? 7000 : 4000);
+            setTimeout(function() { if (toast.parentElement) toast.remove(); }, 4000);
         }
 
         function escapeHtml(str) {
@@ -2571,6 +2936,7 @@
         document.addEventListener('DOMContentLoaded', function() {
             setFontSize(20);
             setSpeechRate(0.85);
+            updateLiveRotationStatusUI();
             loadHistoryFromStorage();
             updateTtsCacheCountUI();
         });
