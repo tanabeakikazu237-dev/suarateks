@@ -42,6 +42,18 @@
     <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" rel="stylesheet">
     <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
     
+    <!-- Apply saved or system theme immediately before paint to prevent flash -->
+    <script>
+        (function() {
+            try {
+                var savedTheme = localStorage.getItem('suarateks_theme');
+                if (savedTheme === 'dark' || (!savedTheme && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
+                    document.documentElement.classList.add('dark');
+                }
+            } catch (e) {}
+        })();
+    </script>
+
     <style>
         :root { --transcript-font-size: 20px; }
         .dynamic-text-indo { font-size: var(--transcript-font-size, 20px); line-height: 1.4; }
@@ -88,6 +100,9 @@
                 <span id="liveWsLabel">TTS Standby</span>
             </span>
             <span id="activeSessionBadge" class="hidden text-[9px] bg-blue-50 text-blue-700 dark:bg-blue-950 dark:text-blue-300 px-2 py-0.5 rounded-full font-extrabold border border-blue-200/50 truncate max-w-[120px] sm:max-w-[180px]"></span>
+            <button onclick="toggleDarkMode()" class="px-2 py-1 bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-700 dark:text-amber-300 rounded-lg text-xs font-bold transition flex items-center justify-center shrink-0" title="ライト / ダークモード切替">
+                <i class="themeToggleIcon fa-solid fa-moon text-[11px]"></i>
+            </button>
             <button onclick="openModal('apiKeyModal')" class="px-2.5 py-1 bg-amber-100 hover:bg-amber-200 text-amber-900 rounded-lg text-xs font-bold transition flex items-center gap-1 shrink-0 whitespace-nowrap">
                 <i class="fa-solid fa-key text-[10px]"></i> API Key
             </button>
@@ -109,9 +124,15 @@
             
             <!-- Display & Speech Settings -->
             <div class="bg-white dark:bg-slate-800 p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm space-y-2 shrink-0">
-                <h3 class="font-extrabold text-xs text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
-                    <i class="fa-solid fa-sliders text-red-600"></i> 表示・音声調整
-                </h3>
+                <div class="flex items-center justify-between">
+                    <h3 class="font-extrabold text-xs text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
+                        <i class="fa-solid fa-sliders text-red-600"></i> 表示・音声調整
+                    </h3>
+                    <button onclick="toggleDarkMode()" class="px-2 py-0.5 rounded-md bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-700 dark:text-slate-200 text-[10px] font-bold transition flex items-center gap-1">
+                        <i class="themeToggleIcon fa-solid fa-moon text-[10px] text-amber-500"></i>
+                        <span id="themeToggleLabel">ダークモード</span>
+                    </button>
+                </div>
                 
                 <div class="space-y-1 bg-slate-50 dark:bg-slate-900/60 p-1.5 rounded-lg border border-slate-200/60 dark:border-slate-700/60">
                     <div class="flex items-center justify-between text-[10px] font-bold text-slate-600 dark:text-slate-300">
@@ -1195,6 +1216,40 @@
             document.documentElement.style.setProperty('--transcript-font-size', num + 'px');
             document.querySelectorAll('.fontSizeDisplayPt').forEach(function(el) { el.textContent = num + 'pt'; });
             document.querySelectorAll('.fontSizeSlider').forEach(function(el) { el.value = num; });
+        }
+
+        // ---------- Theme (Light / Dark Mode) Management ----------
+        function applyThemeUI(isDark) {
+            var root = document.documentElement;
+            if (isDark) {
+                root.classList.add('dark');
+            } else {
+                root.classList.remove('dark');
+            }
+
+            document.querySelectorAll('.themeToggleIcon').forEach(function(icon) {
+                if (isDark) {
+                    icon.classList.remove('fa-moon');
+                    icon.classList.add('fa-sun');
+                } else {
+                    icon.classList.remove('fa-sun');
+                    icon.classList.add('fa-moon');
+                }
+            });
+
+            var label = document.getElementById('themeToggleLabel');
+            if (label) {
+                label.textContent = isDark ? 'ライトモード' : 'ダークモード';
+            }
+        }
+
+        function toggleDarkMode() {
+            var isCurrentlyDark = document.documentElement.classList.contains('dark');
+            var nextIsDark = !isCurrentlyDark;
+            applyThemeUI(nextIsDark);
+            try {
+                localStorage.setItem('suarateks_theme', nextIsDark ? 'dark' : 'light');
+            } catch (e) {}
         }
 
         function adjustFontSize(delta) {
@@ -2498,6 +2553,7 @@
 
         // ---------- App Initialization ----------
         window.addEventListener('DOMContentLoaded', async function() {
+            applyThemeUI(document.documentElement.classList.contains('dark'));
             updateOnlineStatus();
             updateLiveRotationStatusUI();
             await updateTtsCacheCountUI();
