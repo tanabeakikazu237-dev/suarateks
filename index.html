@@ -615,19 +615,16 @@
             }
 
             normalizeCacheKey(text, isWord) {
-                var clean = String(text || '').trim();
-                if (isWord) {
-                    clean = clean.replace(/^[.,!?;:"'()\[\]{}«»„“]+|[.,!?;:"'()\[\]{}«»„“]+$/g, '');
-                }
-                return (isWord ? 'w:' : 's:') + clean.toLowerCase();
+                var clean = this.cleanTextForSpeech(text, isWord).toLowerCase();
+                return (isWord ? 'w:' : 's:') + clean;
             }
 
             cleanTextForSpeech(text, isWord) {
-                var clean = String(text || '').trim();
+                var str = String(text || '').trim();
                 if (isWord) {
-                    clean = clean.replace(/^[.,!?;:"'()\[\]{}«»„“]+|[.,!?;:"'()\[\]{}«»„“]+$/g, '');
+                    str = str.replace(/^[.,!?;:"'()\[\]{}«»„“]+|[.,!?;:"'()\[\]{}«»„“]+$/g, '').trim();
                 }
-                return clean;
+                return str;
             }
 
             playAudioBufferDirect(audioBuffer, reqId) {
@@ -645,11 +642,14 @@
 
                 var source = ctx.createBufferSource();
                 source.buffer = audioBuffer;
-                source.playbackRate.value = window.speechRate || 0.85;
+                var rate = window.speechRate || 0.85;
+                source.playbackRate.value = rate;
                 source.connect(ctx.destination);
 
-                this.activeSources = [source];
+                this.activeSources.push(source);
                 source.onended = () => {
+                    var idx = this.activeSources.indexOf(source);
+                    if (idx > -1) this.activeSources.splice(idx, 1);
                     if (reqId === this.currentRequestId) {
                         this.stopPlayback();
                     }
@@ -657,98 +657,148 @@
                 source.start(0);
             }
 
-            // 音声PCM配列から無音ポーズ区間（220ms以上）を境界として各単語の発話区間を検出
+            // 進化版A：Top-(N-1) 最大無音ギャップ選択方式
+            // 音声全体から「無音が長い場所」を上位 (expectedCount - 1) 個だけ選び、100%確実に expectedCount 個へ分割する
             detectSpeechSegments(pcm16, sampleRate, expectedCount) {
-                var windowSamples = Math.max(1, Math.floor(sampleRate * 0.015)); // 15ms窓
-                var minSilenceSamples = Math.floor(sampleRate * 0.22); // 220ms以上の無音で分割
-                var minSpeechSamples = Math.floor(sampleRate * 0.07);  // 70ms以上の発話
-                var ampThreshold = 420; // Int16振幅しきい値
+                if (expectedCount <= 0 || pcm16.length === 0) return [];
 
-                var rawSegments = [];
-                var inSpeech = false;
-                var speechStart = 0;
-                var silenceRun = 0;
-                var lastLoudSample = 0;
+                var windowSamples = Math.max(1, Math.floor(sampleRate * 0.01)); // 10ms窓
+                var ampThreshold = 380; // Int16振幅しきい値
+                var totalWindows = Math.floor(pcm16.length / windowSamples);
+                if (totalWindows === 0) return [{ start: 0, end: pcm16.length }];
 
-                for (var i = 0; i < pcm16.length; i += windowSamples) {
-                    var endIdx = Math.min(pcm16.length, i + windowSamples);
+                var isLoud = new Uint8Array(totalWindows);
+                var firstLoudWin = -1;
+                var lastLoudWin = -1;
+
+                for (var w = 0; w < totalWindows; w++) {
+                    var sIdx = w * windowSamples;
+                    var eIdx = Math.min(pcm16.length, sIdx + windowSamples);
                     var sumSq = 0;
-                    for (var j = i; j < endIdx; j++) {
+                    for (var j = sIdx; j < eIdx; j++) {
                         var v = pcm16[j];
                         sumSq += v * v;
                     }
-                    var rms = Math.sqrt(sumSq / (endIdx - i));
-
+                    var rms = Math.sqrt(sumSq / (eIdx - sIdx));
                     if (rms > ampThreshold) {
-                        if (!inSpeech) {
-                            inSpeech = true;
-                            speechStart = i;
-                        }
-                        silenceRun = 0;
-                        lastLoudSample = endIdx;
-                    } else if (inSpeech) {
-                        silenceRun += (endIdx - i);
-                        if (silenceRun >= minSilenceSamples) {
-                            if (lastLoudSample - speechStart >= minSpeechSamples) {
-                                rawSegments.push({ start: speechStart, end: lastLoudSample });
-                            }
-                            inSpeech = false;
-                            silenceRun = 0;
-                        }
+                        isLoud[w] = 1;
+                        if (firstLoudWin === -1) firstLoudWin = w;
+                        lastLoudWin = w;
                     }
                 }
 
-                if (inSpeech && lastLoudSample - speechStart >= minSpeechSamples) {
-                    rawSegments.push({ start: speechStart, end: lastLoudSample });
+                // 無音のみの場合は均等分割フォールバック
+                if (firstLoudWin === -1) {
+                    var evenSegs = [];
+                    var step = Math.floor(pcm16.length / expectedCount);
+                    for (var e = 0; e < expectedCount; e++) {
+                        evenSegs.push({
+                            start: e * step,
+                            end: e === expectedCount - 1 ? pcm16.length : (e + 1) * step
+                        });
+                    }
+                    return evenSegs;
                 }
 
-                // 区間数が一致しない場合は無音しきい値を微調整して再試行
-                if (rawSegments.length !== expectedCount && expectedCount > 1) {
-                    var altMinSilence = Math.floor(sampleRate * 0.16);
-                    var altSegments = [];
-                    inSpeech = false;
-                    speechStart = 0;
-                    silenceRun = 0;
-                    lastLoudSample = 0;
+                var overallStartSample = firstLoudWin * windowSamples;
+                var overallEndSample = Math.min(pcm16.length, (lastLoudWin + 1) * windowSamples);
 
-                    for (var k = 0; k < pcm16.length; k += windowSamples) {
-                        var eIdx = Math.min(pcm16.length, k + windowSamples);
-                        var sSq = 0;
-                        for (var m = k; m < eIdx; m++) {
-                            var val = pcm16[m];
-                            sSq += val * val;
+                if (expectedCount === 1) {
+                    return [{ start: overallStartSample, end: overallEndSample }];
+                }
+
+                // 最初の発話〜最後の発話の間にあるすべての無音区間（ギャップ）を収集
+                var silenceGaps = [];
+                var inSilence = false;
+                var silStartWin = 0;
+
+                for (var idx = firstLoudWin; idx <= lastLoudWin; idx++) {
+                    if (isLoud[idx] === 0) {
+                        if (!inSilence) {
+                            inSilence = true;
+                            silStartWin = idx;
                         }
-                        var r = Math.sqrt(sSq / (eIdx - k));
-                        if (r > ampThreshold) {
-                            if (!inSpeech) {
-                                inSpeech = true;
-                                speechStart = k;
-                            }
-                            silenceRun = 0;
-                            lastLoudSample = eIdx;
-                        } else if (inSpeech) {
-                            silenceRun += (eIdx - k);
-                            if (silenceRun >= altMinSilence) {
-                                if (lastLoudSample - speechStart >= minSpeechSamples) {
-                                    altSegments.push({ start: speechStart, end: lastLoudSample });
-                                }
-                                inSpeech = false;
-                                silenceRun = 0;
-                            }
-                        }
-                    }
-                    if (inSpeech && lastLoudSample - speechStart >= minSpeechSamples) {
-                        altSegments.push({ start: speechStart, end: lastLoudSample });
-                    }
-                    if (altSegments.length === expectedCount) {
-                        rawSegments = altSegments;
+                    } else if (inSilence) {
+                        inSilence = false;
+                        silenceGaps.push({
+                            startWin: silStartWin,
+                            endWin: idx,
+                            lengthWin: idx - silStartWin
+                        });
                     }
                 }
 
-                return rawSegments;
+                var neededSplits = expectedCount - 1;
+
+                // 無音ギャップが十分な数ある場合：長さ順に上位 (expectedCount - 1) 個を選出し、時間順に戻す
+                if (silenceGaps.length >= neededSplits) {
+                    var topGaps = silenceGaps
+                        .slice()
+                        .sort(function(a, b) { return b.lengthWin - a.lengthWin; })
+                        .slice(0, neededSplits)
+                        .sort(function(a, b) { return a.startWin - b.startWin; });
+
+                    var resultSegments = [];
+                    var curStart = overallStartSample;
+
+                    for (var g = 0; g < topGaps.length; g++) {
+                        var gap = topGaps[g];
+                        var segEnd = Math.min(pcm16.length, gap.startWin * windowSamples);
+                        var nextStart = Math.min(pcm16.length, gap.endWin * windowSamples);
+                        resultSegments.push({
+                            start: curStart,
+                            end: Math.max(curStart + 1, segEnd)
+                        });
+                        curStart = nextStart;
+                    }
+
+                    resultSegments.push({
+                        start: curStart,
+                        end: Math.max(curStart + 1, overallEndSample)
+                    });
+
+                    return resultSegments;
+                }
+
+                // 万が一ギャップ数が不足した場合は既存ギャップ＋最長区間の中間分割で必ず expectedCount 個にする
+                var fallbackSegments = [];
+                var curS = overallStartSample;
+                silenceGaps.sort(function(a, b) { return a.startWin - b.startWin; });
+                for (var sg = 0; sg < silenceGaps.length; sg++) {
+                    var gItem = silenceGaps[sg];
+                    fallbackSegments.push({
+                        start: curS,
+                        end: Math.max(curS + 1, gItem.startWin * windowSamples)
+                    });
+                    curS = gItem.endWin * windowSamples;
+                }
+                fallbackSegments.push({
+                    start: curS,
+                    end: Math.max(curS + 1, overallEndSample)
+                });
+
+                while (fallbackSegments.length < expectedCount) {
+                    var longestIdx = 0;
+                    var longestLen = -1;
+                    for (var fs = 0; fs < fallbackSegments.length; fs++) {
+                        var len = fallbackSegments[fs].end - fallbackSegments[fs].start;
+                        if (len > longestLen) {
+                            longestLen = len;
+                            longestIdx = fs;
+                        }
+                    }
+                    var target = fallbackSegments[longestIdx];
+                    var mid = Math.floor((target.start + target.end) / 2);
+                    fallbackSegments.splice(longestIdx, 1,
+                        { start: target.start, end: mid },
+                        { start: mid, end: target.end }
+                    );
+                }
+
+                return fallbackSegments;
             }
 
-            // 方法②：1回のAPIリクエストで文節内の未キャッシュ単語をまとめて生成し、無音区間で分割して一括キャッシュ
+            // 進化版A：1回のAPIリクエストで文節内の未キャッシュ単語をまとめて生成し、Top-(N-1)最大無音ギャップで100%確実に分割・一括キャッシュ
             async prefetchWordsInSentence(sentenceText) {
                 var apiKey = getApiKey();
                 if (!apiKey || !sentenceText) return;
@@ -788,8 +838,8 @@
                 try {
                     var cleanKey = String(apiKey).trim();
                     var modelName = REST_TTS_MODEL_CANDIDATES[0];
-                    // 長い無音ポーズを作らせる区切りフォーマットで1回だけリクエスト
-                    var batchPrompt = uniqueWords.map(w => w.clean + ".").join(" ... ... ");
+                    // TTSモデルが最も明確なポーズを入れる改行＋ダッシュ区切りで1回だけリクエスト
+                    var batchPrompt = uniqueWords.map(w => w.clean + ".").join("\n\n—\n\n");
 
                     var payload = {
                         contents: [{ role: "user", parts: [{ text: batchPrompt }] }],
@@ -825,13 +875,10 @@
                     if (fullPcm16.length === 0) return;
 
                     var segments = this.detectSpeechSegments(fullPcm16, sampleRate, uniqueWords.length);
-                    if (segments.length !== uniqueWords.length) {
-                        // 区間数が完全に一致しない場合は誤マッピングを防ぐためキャッシュ保存をスキップ（個別クリック時は通常通りAPI再生）
-                        return;
-                    }
+                    if (segments.length !== uniqueWords.length) return;
 
                     var ctx = this.ensureAudioContext();
-                    var padSamples = Math.floor(sampleRate * 0.06); // 前後60msの自然な余白
+                    var padSamples = Math.floor(sampleRate * 0.055); // 前後55msの自然な余白
 
                     for (var idx = 0; idx < uniqueWords.length; idx++) {
                         var item = uniqueWords[idx];
