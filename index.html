@@ -347,14 +347,29 @@
     <div id="apiKeyModal" class="fixed inset-0 bg-slate-900/60 hidden flex items-center justify-center p-4 z-50">
         <div class="bg-white dark:bg-slate-800 rounded-xl p-4 max-w-sm w-full space-y-3 shadow-xl border border-slate-200 dark:border-slate-700">
             <h3 class="font-bold text-sm text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
-                <i class="fa-solid fa-key text-amber-500"></i> Gemini API Key 設定
+                <i class="fa-solid fa-key text-amber-500"></i> API Key 設定
             </h3>
             <div id="apiKeyNotice" class="hidden p-2 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 rounded text-[11px] text-amber-800 dark:text-amber-200 font-medium leading-snug">
-                <i class="fa-solid fa-triangle-exclamation mr-1 text-amber-600"></i> APIキー認証エラーです。Google AI Studioで新しいAPI Keyを取得・作成して貼り付けてください。
+                <i class="fa-solid fa-triangle-exclamation mr-1 text-amber-600"></i> APIキー認証エラーです。有効なキーを取得・作成して貼り付けてください。
             </div>
-            <p class="text-[10px] text-slate-400">Google AI Studio (https://aistudio.google.com/) で取得した API Key を入力してください</p>
-            <input type="password" id="apiKeyInput" placeholder="API Key (AQ... または AIza...)" class="w-full px-3 py-2 rounded border border-slate-300 dark:border-slate-600 text-xs dark:bg-slate-900 font-mono text-slate-800 dark:text-slate-100 focus:outline-none focus:border-red-500">
-            <div class="flex justify-end gap-2">
+
+            <div class="space-y-1">
+                <label class="block text-[11px] font-bold text-slate-700 dark:text-slate-200">
+                    1. Gemini API Key <span class="text-red-600">*必須</span>（解析・文節TTS用）
+                </label>
+                <p class="text-[10px] text-slate-400">Google AI Studio で取得した API Key を入力</p>
+                <input type="password" id="apiKeyInput" placeholder="AIza..." class="w-full px-3 py-2 rounded border border-slate-300 dark:border-slate-600 text-xs dark:bg-slate-900 font-mono text-slate-800 dark:text-slate-100 focus:outline-none focus:border-red-500">
+            </div>
+
+            <div class="space-y-1 pt-1 border-t border-slate-100 dark:border-slate-700">
+                <label class="block text-[11px] font-bold text-slate-700 dark:text-slate-200">
+                    2. Cloud Text-to-Speech API Key <span class="text-emerald-600 font-normal">（単語発音専用・任意）</span>
+                </label>
+                <p class="text-[10px] text-slate-400 leading-tight">Google Cloud Console で「Cloud Text-to-Speech API」を有効化したキーを設定すると単語が超高速発音されます（未設定時はGeminiで代用）</p>
+                <input type="password" id="cloudTtsKeyInput" placeholder="AIza...（未入力でも動作します）" class="w-full px-3 py-2 rounded border border-slate-300 dark:border-slate-600 text-xs dark:bg-slate-900 font-mono text-slate-800 dark:text-slate-100 focus:outline-none focus:border-emerald-500">
+            </div>
+
+            <div class="flex justify-end gap-2 pt-1">
                 <button onclick="closeModal('apiKeyModal')" class="px-3 py-1 text-xs text-slate-500 hover:text-slate-700">キャンセル</button>
                 <button onclick="saveApiKeyFromModal()" class="px-3 py-1 bg-red-600 hover:bg-red-700 text-white rounded text-xs font-bold">保存して再開</button>
             </div>
@@ -367,6 +382,7 @@
         const DB_VERSION = 2;
         const STORE_NAME = 'sessions';
         const TTS_STORE_NAME = 'tts_audio_cache';
+        const MAX_MEMORY_AUDIO_CACHE = 60;
 
         // REST TTS candidate models（gemini-2.5-flash-preview-tts を最優先）
         const REST_TTS_MODEL_CANDIDATES = [
@@ -385,6 +401,20 @@
             'saya','anda','mereka','kita','kami','dia','ia','ya','tidak','bukan','pula','lagi','juga','saja',
             'dengan','oleh','maka','kalau','sebab','karena','bahwa','saat','ketika','ada','adalah'
         ]);
+
+        // ---------- XSS Prevention / HTML Escaping Utilities ----------
+        function escapeHtml(str) {
+            return String(str || '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
+        function escapeHtmlAttr(str) {
+            return escapeHtml(str);
+        }
 
         // ---------- IndexedDB Management (Sessions + Persistent TTS WAV Cache) ----------
         function openIndexedDB() {
@@ -566,23 +596,44 @@
             } catch (err) {}
         }
 
-        // ---------- Gemini REST SSE Streaming TTS Engine ----------
-        //    (gemini-2.5-flash-preview-tts 優先 / 1リクエストバッチ結合単語プリキャッシュ対応)
         // ---------- Gemini REST SSE Streaming TTS + Cloud TTS Word Engine ----------
         class GeminiStreamingTTS {
             constructor() {
                 this.audioCtx = null;
-                this.memoryBufferCache = new Map(); // L1 Cache: cacheKey -> AudioBuffer
+                this.memoryBufferCache = new Map(); // L1 LRU Cache: cacheKey -> AudioBuffer
                 this.activeSources = [];
                 this.nextPlayTime = 0;
                 this.currentRequestId = 0;
                 this.activeAbortController = null;
+                this.cloudTtsAvailable = true;
 
                 this.activeUi = {
                     type: null,      // 'block' | 'word'
                     blockId: null,
                     wordEl: null
                 };
+            }
+
+            // L1 LRU メモリキャッシュ取得（参照された要素を最新位置へ移動）
+            getMemoryCache(cacheKey) {
+                if (!this.memoryBufferCache.has(cacheKey)) return null;
+                var buf = this.memoryBufferCache.get(cacheKey);
+                this.memoryBufferCache.delete(cacheKey);
+                this.memoryBufferCache.set(cacheKey, buf);
+                return buf;
+            }
+
+            // L1 LRU メモリキャッシュ保存（MAX_MEMORY_AUDIO_CACHE 超過時は最古を破棄）
+            setMemoryCache(cacheKey, audioBuffer) {
+                if (this.memoryBufferCache.has(cacheKey)) {
+                    this.memoryBufferCache.delete(cacheKey);
+                } else if (this.memoryBufferCache.size >= MAX_MEMORY_AUDIO_CACHE) {
+                    var oldestKey = this.memoryBufferCache.keys().next().value;
+                    if (oldestKey !== undefined) {
+                        this.memoryBufferCache.delete(oldestKey);
+                    }
+                }
+                this.memoryBufferCache.set(cacheKey, audioBuffer);
             }
 
             ensureAudioContext() {
@@ -685,8 +736,8 @@
             }
 
             // 単語専用：Google Cloud Text-to-Speech API（超高速・履歴蓄積なし・文字数課金のみ）
-            async speakWordViaCloudTts(apiKey, wordText, cacheKey, reqId) {
-                var cleanKey = String(apiKey || '').trim();
+            async speakWordViaCloudTts(cloudApiKey, wordText, cacheKey, reqId) {
+                var cleanKey = String(cloudApiKey || '').trim();
                 var abortCtrl = new AbortController();
                 this.activeAbortController = abortCtrl;
                 var url = 'https://texttospeech.googleapis.com/v1/text:synthesize?key=' + encodeURIComponent(cleanKey);
@@ -718,7 +769,9 @@
 
                         if (!res.ok) {
                             var errText = await res.text();
-                            throw new Error('Cloud TTS (' + voiceSpec.name + ') HTTP ' + res.status + ': ' + errText);
+                            var err = new Error('Cloud TTS (' + voiceSpec.name + ') HTTP ' + res.status + ': ' + errText);
+                            err.status = res.status;
+                            throw err;
                         }
 
                         var data = await res.json();
@@ -735,13 +788,18 @@
                         var decodedBuf = await ctx.decodeAudioData(wavBuf.slice(0));
                         if (reqId !== this.currentRequestId) return;
 
-                        this.memoryBufferCache.set(cacheKey, decodedBuf);
+                        this.setMemoryCache(cacheKey, decodedBuf);
                         this.playAudioBufferDirect(decodedBuf, reqId);
 
                         await dbPutTtsCache(cacheKey, wavBlob, true);
                         return;
                     } catch (err) {
                         if (err && err.name === 'AbortError') throw err;
+                        // 認証・権限エラー（400/401/403）の場合は以降のボイス試行と次回以降のCloud TTS試行を即時スキップ
+                        if (err && (err.status === 400 || err.status === 401 || err.status === 403)) {
+                            this.cloudTtsAvailable = false;
+                            throw err;
+                        }
                         lastErr = err;
                     }
                 }
@@ -797,8 +855,9 @@
                 this.activeAbortController = abortCtrl;
                 var lastErr = null;
 
-                var textVariants = isWord && !/[.!?]$/.test(speechText)
-                    ? [speechText, speechText + "."]
+                // 単語をGemini TTSでフォールバック発音する場合は、400エラー防止のため明確なインドネシア語読み上げ指示を付与
+                var textVariants = isWord
+                    ? ['Ucapkan kata bahasa Indonesia berikut dengan jelas: "' + speechText + '"']
                     : [speechText];
 
                 for (var m = 0; m < REST_TTS_MODEL_CANDIDATES.length; m++) {
@@ -940,7 +999,7 @@
                                 for (var si = 0; si < mergedPcm16.length; si++) {
                                     chData[si] = mergedPcm16[si] / 32768.0;
                                 }
-                                this.memoryBufferCache.set(cacheKey, fullBuffer);
+                                this.setMemoryCache(cacheKey, fullBuffer);
 
                                 var wavBlob = pcmToWav(mergedPcm16, sampleRate);
                                 await dbPutTtsCache(cacheKey, wavBlob, isWord);
@@ -962,6 +1021,7 @@
                             });
                             if (!res2.ok) {
                                 var errBody2 = await res2.text();
+                                console.warn('[Gemini TTS 400/Error Detail]', errBody2);
                                 throw new Error('REST TTS (' + modelName + ') HTTP ' + res2.status + ': ' + errBody2);
                             }
                             var data = await res2.json();
@@ -988,7 +1048,7 @@
                                 chData2[j] = pcm16_2[j] / 32768.0;
                             }
 
-                            this.memoryBufferCache.set(cacheKey, directBuffer);
+                            this.setMemoryCache(cacheKey, directBuffer);
                             this.playAudioBufferDirect(directBuffer, reqId);
 
                             var wavBlob2 = pcmToWav(pcm16_2, sampleRate2);
@@ -1028,9 +1088,9 @@
                     wordEl: wordEl
                 };
 
-                // 1. L1 Memory AudioBuffer Cache (0ms / API課金なし)
-                if (this.memoryBufferCache.has(cacheKey)) {
-                    var cachedBuf = this.memoryBufferCache.get(cacheKey);
+                // 1. L1 LRU Memory AudioBuffer Cache (0ms / API課金なし)
+                var cachedBuf = this.getMemoryCache(cacheKey);
+                if (cachedBuf) {
                     this.playAudioBufferDirect(cachedBuf, reqId);
                     return;
                 }
@@ -1046,7 +1106,7 @@
                         var decodedBuf = await ctx.decodeAudioData(arrayBuf);
                         if (reqId !== this.currentRequestId) return;
 
-                        this.memoryBufferCache.set(cacheKey, decodedBuf);
+                        this.setMemoryCache(cacheKey, decodedBuf);
                         this.playAudioBufferDirect(decodedBuf, reqId);
                         return;
                     } catch (decodeErr) {}
@@ -1068,14 +1128,18 @@
                 try {
                     this.ensureAudioContext();
                     if (isWord) {
-                        // 単語は超高速・文字数課金のみの Google Cloud Text-to-Speech API を優先使用
-                        try {
-                            await this.speakWordViaCloudTts(apiKey, speechText, cacheKey, reqId);
-                        } catch (cloudErr) {
-                            if (cloudErr && cloudErr.name === 'AbortError') throw cloudErr;
-                            console.warn('[CloudTTS Word Fallback to Gemini]', cloudErr.message);
-                            await this.speakViaRestStreaming(apiKey, speechText, cacheKey, true, reqId);
+                        // 専用の Cloud TTS API Key が設定されている場合は最優先で使用（未設定なら Gemini API Key を試行）
+                        var cloudKey = getCloudTtsApiKey() || apiKey;
+                        if (this.cloudTtsAvailable && cloudKey) {
+                            try {
+                                await this.speakWordViaCloudTts(cloudKey, speechText, cacheKey, reqId);
+                                return;
+                            } catch (cloudErr) {
+                                if (cloudErr && cloudErr.name === 'AbortError') throw cloudErr;
+                                console.warn('[CloudTTS Word Fallback to Gemini]', cloudErr.message);
+                            }
                         }
+                        await this.speakViaRestStreaming(apiKey, speechText, cacheKey, true, reqId);
                     } else {
                         // 文節は Gemini 2.5 Flash Preview TTS (SSEストリーミング) で流暢に再生
                         await this.speakViaRestStreaming(apiKey, speechText, cacheKey, false, reqId);
@@ -1259,6 +1323,11 @@
 
         function getApiKey() { 
             var key = localStorage.getItem('suarateks_gemini_key') || '';
+            return String(key).trim().replace(/^["']|["']$/g, '');
+        }
+
+        function getCloudTtsApiKey() {
+            var key = localStorage.getItem('suarateks_cloud_tts_key') || '';
             return String(key).trim().replace(/^["']|["']$/g, '');
         }
 
@@ -2041,15 +2110,15 @@
             });
         }
 
+        // XSS・特殊文字（Jum'at 等のアポストロフィ）に安全な単語インタラクティブHTML生成
         function makeInteractiveWordsHtml(text) {
             if (!text) return '';
             var tokens = String(text).split(/(\s+)/);
             return tokens.map(function(token) {
                 if (!token.trim()) return token;
                 var cleanWord = token.replace(/^[.,!?;:"'()\[\]{}«»„“]+|[.,!?;:"'()\[\]{}«»„“]+$/g, '');
-                if (!cleanWord) return token;
-                var safeWord = cleanWord.replace(/'/g, "\\'");
-                return '<span class="word-clickable" onclick="event.stopPropagation(); speakWordLiveTTS(\'' + safeWord + '\', this)" title="クリックで即時発音">' + token + '</span>';
+                if (!cleanWord) return escapeHtml(token);
+                return '<span class="word-clickable" data-word="' + escapeHtmlAttr(cleanWord) + '" title="クリックで即時発音">' + escapeHtml(token) + '</span>';
             }).join('');
         }
 
@@ -2066,25 +2135,23 @@
             if (emptyState) emptyState.classList.add('hidden');
 
             container.innerHTML = window.transcriptBlocks.map(function(block, idx) {
+                var safeBlockId = escapeHtmlAttr(block.id);
                 return '<div class="bg-white dark:bg-slate-800 p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm space-y-2 transition hover:border-slate-300">' +
                     '<div class="flex items-center justify-between gap-2">' +
                         '<span class="text-[10px] font-extrabold text-slate-400 bg-slate-100 dark:bg-slate-900 px-2 py-0.5 rounded-md">#' + (idx + 1) + '</span>' +
-                        '<button data-block-id="' + block.id + '" onclick="toggleSpeechLiveTTS(\'' + block.id + '\')" class="btn-toggle-speech w-7 h-7 rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-100 flex items-center justify-center transition shadow-xs" title="Geminiストリーミング音声再生/停止">' +
-                            '<i class="fa-solid fa-volume-high text-xs"></i>' +
+                        '<button data-block-id="' + safeBlockId + '" class="btn-toggle-speech w-7 h-7 rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-100 flex items-center justify-center transition shadow-xs" title="Geminiストリーミング音声再生/停止">' +
+                            '<i class="fa-solid fa-volume-high text-xs pointer-events-none"></i>' +
                         '</button>' +
                     '</div>' +
                     '<p class="dynamic-text-indo font-bold text-slate-800 dark:text-slate-100 tracking-tight">' + makeInteractiveWordsHtml(block.indonesian) + '</p>' +
-                    '<p class="dynamic-text-ja font-medium text-slate-600 dark:text-slate-300 border-t border-slate-100 dark:border-slate-700/70 pt-2">' + (block.japanese || '') + '</p>' +
+                    '<p class="dynamic-text-ja font-medium text-slate-600 dark:text-slate-300 border-t border-slate-100 dark:border-slate-700/70 pt-2">' + escapeHtml(block.japanese || '') + '</p>' +
                 '</div>';
             }).join('');
         }
 
         function formatGrammarHtml(rawText) {
             if (!rawText) return '';
-            var escaped = String(rawText)
-                .replace(/&/g, '&amp;')
-                .replace(/</g, '&lt;')
-                .replace(/>/g, '&gt;');
+            var escaped = escapeHtml(rawText);
             escaped = escaped.replace(/(【[^】]+】)/g, '<span class="inline-block font-extrabold text-red-600 dark:text-red-400 mt-1.5 mb-0.5">$1</span>');
             return escaped.replace(/\n/g, '<br>');
         }
@@ -2102,14 +2169,15 @@
             if (emptyState) emptyState.classList.add('hidden');
 
             container.innerHTML = window.transcriptBlocks.map(function(block, idx) {
+                var safeBlockId = escapeHtmlAttr(block.id);
                 return '<div class="bg-white dark:bg-slate-800 p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm space-y-2.5">' +
                     '<div class="flex items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-700 pb-2">' +
                         '<div class="flex items-center gap-2">' +
                             '<span class="text-[10px] font-extrabold text-white bg-red-600 px-2 py-0.5 rounded-md">#' + (idx + 1) + '</span>' +
-                            '<span class="text-xs font-bold text-slate-500">' + (block.japanese || '') + '</span>' +
+                            '<span class="text-xs font-bold text-slate-500">' + escapeHtml(block.japanese || '') + '</span>' +
                         '</div>' +
-                        '<button data-block-id="' + block.id + '" onclick="toggleSpeechLiveTTS(\'' + block.id + '\')" class="btn-toggle-speech w-7 h-7 rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-100 flex items-center justify-center transition shrink-0" title="発音確認">' +
-                            '<i class="fa-solid fa-volume-high text-xs"></i>' +
+                        '<button data-block-id="' + safeBlockId + '" class="btn-toggle-speech w-7 h-7 rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-100 flex items-center justify-center transition shrink-0" title="発音確認">' +
+                            '<i class="fa-solid fa-volume-high text-xs pointer-events-none"></i>' +
                         '</button>' +
                     '</div>' +
                     '<p class="dynamic-text-indo font-extrabold text-slate-800 dark:text-slate-100">' + makeInteractiveWordsHtml(block.indonesian) + '</p>' +
@@ -2192,19 +2260,19 @@
                 if (listContainer) {
                     listContainer.classList.remove('hidden');
                     listContainer.innerHTML = filtered.map(function(v) {
-                        var safeIndo = (v.indonesian || '').replace(/'/g, "\\'");
+                        var safeIndoAttr = escapeHtmlAttr(v.indonesian || '');
                         return '<div class="bg-white dark:bg-slate-800 p-3 rounded-xl border border-slate-200 dark:border-slate-700 shadow-xs flex items-center justify-between gap-2">' +
                             '<div class="space-y-0.5 min-w-0">' +
                                 '<div class="flex items-center gap-1.5 flex-wrap">' +
-                                    '<span class="font-extrabold text-sm text-slate-800 dark:text-slate-100">' + v.indonesian + '</span>' +
-                                    (v.baseForm && v.baseForm.toLowerCase() !== v.indonesian.toLowerCase() ? '<span class="text-[10px] text-slate-400">(原形: ' + v.baseForm + ')</span>' : '') +
+                                    '<span class="font-extrabold text-sm text-slate-800 dark:text-slate-100">' + escapeHtml(v.indonesian) + '</span>' +
+                                    (v.baseForm && v.baseForm.toLowerCase() !== v.indonesian.toLowerCase() ? '<span class="text-[10px] text-slate-400">(原形: ' + escapeHtml(v.baseForm) + ')</span>' : '') +
                                     '<span class="text-[9px] font-bold px-1.5 py-0.2 rounded bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300">' + translatePosLabel(v.pos) + '</span>' +
                                 '</div>' +
-                                '<p class="text-xs font-bold text-emerald-700 dark:text-emerald-400">' + v.japanese + '</p>' +
-                                (v.context ? '<p class="text-[10px] text-slate-400 italic truncate">' + v.context + '</p>' : '') +
+                                '<p class="text-xs font-bold text-emerald-700 dark:text-emerald-400">' + escapeHtml(v.japanese) + '</p>' +
+                                (v.context ? '<p class="text-[10px] text-slate-400 italic truncate">' + escapeHtml(v.context) + '</p>' : '') +
                             '</div>' +
-                            '<button onclick="speakWordLiveTTS(\'' + safeIndo + '\', this)" class="w-8 h-8 rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-100 flex items-center justify-center shrink-0 transition" title="単語を即時発音">' +
-                                '<i class="fa-solid fa-volume-high text-xs"></i>' +
+                            '<button data-vocab-word="' + safeIndoAttr + '" class="btn-vocab-speak w-8 h-8 rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-100 flex items-center justify-center shrink-0 transition" title="単語を即時発音">' +
+                                '<i class="fa-solid fa-volume-high text-xs pointer-events-none"></i>' +
                             '</button>' +
                         '</div>';
                     }).join('');
@@ -2304,16 +2372,17 @@
             listEl.innerHTML = sessions.map(function(item) {
                 var isChecked = window.selectedHistoryIds.includes(item.id);
                 var isActive = window.currentLoadedSessionId === item.id;
+                var safeId = escapeHtmlAttr(item.id);
                 return '<div class="flex items-center justify-between p-1.5 rounded-lg border text-xs transition ' + (isActive ? 'bg-red-50/70 dark:bg-red-950/30 border-red-300 dark:border-red-800' : 'bg-slate-50 dark:bg-slate-900/50 border-slate-200/70 dark:border-slate-700/70 hover:bg-slate-100') + '">' +
-                    '<div class="flex items-center gap-1.5 min-w-0 flex-1 cursor-pointer" onclick="loadSessionById(\'' + item.id + '\')">' +
-                        '<input type="checkbox" ' + (isChecked ? 'checked' : '') + ' onclick="event.stopPropagation(); toggleHistorySelection(\'' + item.id + '\')" class="accent-red-600 rounded shrink-0">' +
+                    '<div class="history-item-row flex items-center gap-1.5 min-w-0 flex-1 cursor-pointer" data-session-id="' + safeId + '">' +
+                        '<input type="checkbox" ' + (isChecked ? 'checked' : '') + ' data-session-id="' + safeId + '" class="history-item-checkbox accent-red-600 rounded shrink-0">' +
                         '<div class="min-w-0 flex-1">' +
-                            '<p class="font-bold text-[11px] text-slate-800 dark:text-slate-100 truncate">' + (item.fileName || '無題データ') + '</p>' +
-                            '<p class="text-[9px] text-slate-400">' + (item.date || '') + ' ・ ' + (item.blocks ? item.blocks.length : 0) + '文</p>' +
+                            '<p class="font-bold text-[11px] text-slate-800 dark:text-slate-100 truncate">' + escapeHtml(item.fileName || '無題データ') + '</p>' +
+                            '<p class="text-[9px] text-slate-400">' + escapeHtml(item.date || '') + ' ・ ' + (item.blocks ? item.blocks.length : 0) + '文</p>' +
                         '</div>' +
                     '</div>' +
-                    '<button onclick="event.stopPropagation(); deleteHistoryItem(\'' + item.id + '\')" class="p-1 text-slate-400 hover:text-rose-600 shrink-0" title="削除">' +
-                        '<i class="fa-solid fa-trash-can text-[10px]"></i>' +
+                    '<button data-session-id="' + safeId + '" class="btn-delete-history p-1 text-slate-400 hover:text-rose-600 shrink-0" title="削除">' +
+                        '<i class="fa-solid fa-trash-can text-[10px] pointer-events-none"></i>' +
                     '</button>' +
                 '</div>';
             }).join('');
@@ -2509,6 +2578,8 @@
             if (modalId === 'apiKeyModal') {
                 var input = document.getElementById('apiKeyInput');
                 if (input) input.value = getApiKey();
+                var cloudInput = document.getElementById('cloudTtsKeyInput');
+                if (cloudInput) cloudInput.value = getCloudTtsApiKey();
                 var notice = document.getElementById('apiKeyNotice');
                 if (notice) {
                     if (showNotice) notice.classList.remove('hidden');
@@ -2528,8 +2599,19 @@
             if (!input) return;
             var key = String(input.value || '').trim().replace(/^["']|["']$/g, '');
             localStorage.setItem('suarateks_gemini_key', key);
+
+            var cloudInput = document.getElementById('cloudTtsKeyInput');
+            if (cloudInput) {
+                var cloudKey = String(cloudInput.value || '').trim().replace(/^["']|["']$/g, '');
+                localStorage.setItem('suarateks_cloud_tts_key', cloudKey);
+            }
+
+            // 新しいAPI Key設定時にCloud TTSの可用性フラグをリセット
+            if (window.liveTtsEngine) {
+                window.liveTtsEngine.cloudTtsAvailable = true;
+            }
             closeModal('apiKeyModal');
-            showToast('Gemini API Key を保存しました', 'info');
+            showToast('API Key を保存しました', 'info');
         }
 
         function showToast(message, type) {
@@ -2541,7 +2623,7 @@
                 : 'bg-slate-800 dark:bg-slate-700 text-white';
             toast.className = bgClass + ' px-3.5 py-2.5 rounded-xl shadow-lg text-xs font-bold flex items-center gap-2 pointer-events-auto transition-all duration-300';
             var icon = type === 'error' ? 'fa-circle-exclamation' : 'fa-circle-info';
-            toast.innerHTML = '<i class="fa-solid ' + icon + '"></i><span>' + message + '</span>';
+            toast.innerHTML = '<i class="fa-solid ' + icon + '"></i><span>' + escapeHtml(message) + '</span>';
             container.appendChild(toast);
             setTimeout(function() {
                 toast.style.opacity = '0';
@@ -2551,8 +2633,65 @@
             }, 3500);
         }
 
+        // ---------- Event Delegation Setup (XSS-Safe Dynamic Elements) ----------
+        function setupEventDelegation() {
+            // 本文・文法解剖・単語一覧のクリックイベント委譲
+            var panelTranscript = document.getElementById('panelTranscript');
+            if (panelTranscript) {
+                panelTranscript.addEventListener('click', function(e) {
+                    var wordEl = e.target.closest('.word-clickable');
+                    if (wordEl && wordEl.dataset.word) {
+                        e.stopPropagation();
+                        speakWordLiveTTS(wordEl.dataset.word, wordEl);
+                        return;
+                    }
+
+                    var blockBtn = e.target.closest('.btn-toggle-speech');
+                    if (blockBtn && blockBtn.dataset.blockId) {
+                        e.stopPropagation();
+                        toggleSpeechLiveTTS(blockBtn.dataset.blockId);
+                        return;
+                    }
+
+                    var vocabBtn = e.target.closest('.btn-vocab-speak');
+                    if (vocabBtn && vocabBtn.dataset.vocabWord) {
+                        e.stopPropagation();
+                        speakWordLiveTTS(vocabBtn.dataset.vocabWord, vocabBtn);
+                        return;
+                    }
+                });
+            }
+
+            // 履歴リストのクリックイベント委譲
+            var historyList = document.getElementById('historyList');
+            if (historyList) {
+                historyList.addEventListener('click', function(e) {
+                    var checkbox = e.target.closest('.history-item-checkbox');
+                    if (checkbox && checkbox.dataset.sessionId) {
+                        e.stopPropagation();
+                        toggleHistorySelection(checkbox.dataset.sessionId);
+                        return;
+                    }
+
+                    var delBtn = e.target.closest('.btn-delete-history');
+                    if (delBtn && delBtn.dataset.sessionId) {
+                        e.stopPropagation();
+                        deleteHistoryItem(delBtn.dataset.sessionId);
+                        return;
+                    }
+
+                    var row = e.target.closest('.history-item-row');
+                    if (row && row.dataset.sessionId) {
+                        loadSessionById(row.dataset.sessionId);
+                        return;
+                    }
+                });
+            }
+        }
+
         // ---------- App Initialization ----------
         window.addEventListener('DOMContentLoaded', async function() {
+            setupEventDelegation();
             applyThemeUI(document.documentElement.classList.contains('dark'));
             updateOnlineStatus();
             updateLiveRotationStatusUI();
