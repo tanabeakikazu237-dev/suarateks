@@ -160,8 +160,8 @@
 
                 <div class="space-y-1 bg-slate-50 dark:bg-slate-900/60 p-1.5 rounded-lg border border-slate-200/60 dark:border-slate-700/60">
                     <div class="flex items-center justify-between text-[10px] font-bold text-slate-600 dark:text-slate-300">
-                        <span><i class="fa-solid fa-bolt text-amber-500 mr-1"></i>ストリーミングTTS</span>
-                        <span id="liveRotationStatusLabel" class="text-emerald-600 font-extrabold">2.5-flash-tts (SSE)</span>
+                        <span><i class="fa-solid fa-bolt text-amber-500 mr-1"></i>音声合成エンジン</span>
+                        <span id="liveRotationStatusLabel" class="text-emerald-600 font-extrabold">Cloud TTS 優先</span>
                     </div>
                     <div class="flex items-center justify-between text-[9px] text-slate-400">
                         <span id="ttsCacheCountLabel">永続WAVキャッシュ: 計算中...</span>
@@ -355,7 +355,7 @@
 
             <div class="space-y-1">
                 <label class="block text-[11px] font-bold text-slate-700 dark:text-slate-200">
-                    1. Gemini API Key <span class="text-red-600">*必須</span>（解析・文節TTS用）
+                    1. Gemini API Key <span class="text-red-600">*必須</span>（テキスト解析・TTS予備用）
                 </label>
                 <p class="text-[10px] text-slate-400">Google AI Studio で取得した API Key を入力</p>
                 <input type="password" id="apiKeyInput" placeholder="AIza..." class="w-full px-3 py-2 rounded border border-slate-300 dark:border-slate-600 text-xs dark:bg-slate-900 font-mono text-slate-800 dark:text-slate-100 focus:outline-none focus:border-red-500">
@@ -364,11 +364,11 @@
             <div class="space-y-1 pt-1 border-t border-slate-100 dark:border-slate-700">
                 <div class="flex items-center justify-between">
                     <label class="block text-[11px] font-bold text-slate-700 dark:text-slate-200">
-                        2. Google Cloud サービスアカウント JSON <span class="text-emerald-600 font-normal">（単語発音専用）</span>
+                        2. Google Cloud サービスアカウント JSON <span class="text-emerald-600 font-normal">（文節・単語TTS用）</span>
                     </label>
                     <button type="button" onclick="clearServiceAccountJson()" class="text-[10px] text-rose-500 hover:underline font-bold">削除</button>
                 </div>
-                <p class="text-[10px] text-slate-400 leading-tight">ブラウザ内のWeb Crypto APIで安全にOAuth2トークンを生成し、Cloud Text-to-Speech APIを直接呼び出します（外部サーバー送信なし）。</p>
+                <p class="text-[10px] text-slate-400 leading-tight">ブラウザ内のWeb Crypto APIで安全にOAuth2トークンを生成し、文節・単語のすべてでCloud Text-to-Speech APIを直接呼び出します（外部サーバー送信なし）。</p>
                 <div class="flex items-center gap-1.5 pt-0.5">
                     <label class="flex-1 py-1.5 px-2.5 bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/40 dark:hover:bg-emerald-900/50 text-emerald-800 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 rounded text-[11px] font-bold cursor-pointer transition flex items-center justify-center gap-1.5">
                         <i class="fa-solid fa-file-shield"></i>
@@ -403,8 +403,8 @@
             "gemini-2.5-flash-preview-tts"
         ];
 
-        // Google Cloud Text-to-Speech 単語専用ボイス候補（超高速・文字数課金のみ）
-        const CLOUD_TTS_WORD_VOICES = [
+        // Google Cloud Text-to-Speech ボイス候補（文節・単語共通、超高速・文字数課金のみ）
+        const CLOUD_TTS_VOICES = [
             { languageCode: "id-ID", name: "id-ID-Chirp3-HD-Puck" },
             { languageCode: "id-ID", name: "id-ID-Wavenet-A" },
             { languageCode: "id-ID", name: "id-ID-Standard-A" }
@@ -850,9 +850,8 @@
                 };
                 source.start(0);
             }
-
-            // 単語専用：Google Cloud Text-to-Speech API（OAuth2 Bearer認証・超高速・文字数課金のみ）
-            async speakWordViaCloudTts(saJson, wordText, cacheKey, reqId) {
+            // 文節・単語共通：Google Cloud Text-to-Speech API（OAuth2 Bearer認証・超高速・文字数課金のみ）
+            async speakViaCloudTts(saJson, targetText, cacheKey, isWord, reqId) {
                 var abortCtrl = new AbortController();
                 this.activeAbortController = abortCtrl;
                 var accessToken = await this.getCloudTtsOAuthToken(saJson);
@@ -861,12 +860,12 @@
                 var url = 'https://texttospeech.googleapis.com/v1/text:synthesize';
                 var lastErr = null;
 
-                for (var i = 0; i < CLOUD_TTS_WORD_VOICES.length; i++) {
+                for (var i = 0; i < CLOUD_TTS_VOICES.length; i++) {
                     if (reqId !== this.currentRequestId) return;
-                    var voiceSpec = CLOUD_TTS_WORD_VOICES[i];
+                    var voiceSpec = CLOUD_TTS_VOICES[i];
 
                     var payload = {
-                        input: { text: wordText },
+                        input: { text: targetText },
                         voice: {
                             languageCode: voiceSpec.languageCode,
                             name: voiceSpec.name
@@ -912,7 +911,7 @@
                         this.setMemoryCache(cacheKey, decodedBuf);
                         this.playAudioBufferDirect(decodedBuf, reqId, 'Cloud TTS');
 
-                        await dbPutTtsCache(cacheKey, wavBlob, true);
+                        await dbPutTtsCache(cacheKey, wavBlob, isWord);
                         return;
                     } catch (err) {
                         if (err && err.name === 'AbortError') throw err;
@@ -920,13 +919,14 @@
                         if (err && (err.status === 400 || err.status === 401 || err.status === 403 || err.status === 404)) {
                             this.cloudTtsAvailable = false;
                             updateServiceAccountStatusUI();
+                            updateLiveRotationStatusUI();
                             throw err;
                         }
                         lastErr = err;
                     }
                 }
 
-                throw lastErr || new Error('Google Cloud TTS での単語音声生成に失敗しました');
+                throw lastErr || new Error('Google Cloud TTS での音声生成に失敗しました');
             }
 
             enqueuePcm16Chunk(pcm16, sampleRate, reqId, isFirstChunk, engineLabel) {
@@ -1234,15 +1234,15 @@
                     } catch (decodeErr) {}
                 }
 
-                // 3. L3 未キャッシュ時の音声合成
+                // 3. L3 未キャッシュ時の音声合成（文節・単語ともに Cloud TTS を最優先）
                 var apiKey = getApiKey();
                 var saJson = getServiceAccountJson();
-                var useCloudTts = isWord && this.cloudTtsAvailable && Boolean(saJson);
+                var useCloudTts = this.cloudTtsAvailable && Boolean(saJson);
 
                 if (!useCloudTts && !apiKey) {
                     this.stopPlayback();
                     openModal('apiKeyModal');
-                    showToast('Gemini API Keyを設定してください', 'error');
+                    showToast('API Key またはサービスアカウントJSONを設定してください', 'error');
                     return;
                 }
 
@@ -1252,27 +1252,23 @@
 
                 try {
                     this.ensureAudioContext();
-                    if (isWord) {
-                        // サービスアカウントJSONが設定されている場合は OAuth2 + Cloud TTS で超高速発音
-                        if (useCloudTts) {
-                            try {
-                                await this.speakWordViaCloudTts(saJson, speechText, cacheKey, reqId);
-                                return;
-                            } catch (cloudErr) {
-                                if (cloudErr && cloudErr.name === 'AbortError') throw cloudErr;
-                                console.warn('[CloudTTS Word Fallback to Gemini]', cloudErr.message);
-                                showToast('Cloud TTS切替フォールバック: ' + cloudErr.message.slice(0, 80), 'error');
-                                if (!apiKey) {
-                                    throw cloudErr;
-                                }
-                                this.updateWsBadge('connecting', 'Gemini TTS');
+                    // サービスアカウントJSONが設定されている場合は、文節・単語のすべてで OAuth2 + Cloud TTS を使用
+                    if (useCloudTts) {
+                        try {
+                            await this.speakViaCloudTts(saJson, speechText, cacheKey, isWord, reqId);
+                            return;
+                        } catch (cloudErr) {
+                            if (cloudErr && cloudErr.name === 'AbortError') throw cloudErr;
+                            console.warn('[CloudTTS Fallback to Gemini]', cloudErr.message);
+                            showToast('Cloud TTS切替フォールバック: ' + cloudErr.message.slice(0, 80), 'error');
+                            if (!apiKey) {
+                                throw cloudErr;
                             }
+                            this.updateWsBadge('connecting', 'Gemini TTS');
                         }
-                        await this.speakViaRestStreaming(apiKey, speechText, cacheKey, true, reqId);
-                    } else {
-                        // 文節は Gemini 2.5 Flash Preview TTS (SSEストリーミング) で流暢に再生
-                        await this.speakViaRestStreaming(apiKey, speechText, cacheKey, false, reqId);
                     }
+                    // Cloud TTS 未設定またはフォールバック時は Gemini 2.5 Flash Preview TTS を使用
+                    await this.speakViaRestStreaming(apiKey, speechText, cacheKey, isWord, reqId);
                 } catch (err) {
                     if (err && err.name === 'AbortError') return;
                     if (reqId === this.currentRequestId) {
@@ -1295,8 +1291,15 @@
 
         function updateLiveRotationStatusUI() {
             var el = document.getElementById('liveRotationStatusLabel');
-            if (el) {
-                el.textContent = '2.5-flash-tts (SSE)';
+            if (!el) return;
+            var sa = getServiceAccountJson();
+            var isDisabledByError = window.liveTtsEngine && window.liveTtsEngine.cloudTtsAvailable === false;
+            if (sa && !isDisabledByError) {
+                el.textContent = 'Cloud TTS (全音声)';
+                el.className = 'text-emerald-600 font-extrabold';
+            } else {
+                el.textContent = 'Gemini TTS (予備)';
+                el.className = 'text-amber-600 font-extrabold';
             }
         }
 
@@ -1478,7 +1481,7 @@
                         statusEl.textContent = 'フォールバック中（APIエラー検知）: ' + sa.client_email;
                         statusEl.className = 'text-[10px] font-mono text-amber-600 dark:text-amber-400 truncate font-bold';
                     } else {
-                        statusEl.textContent = '設定済 (Cloud TTS有効): ' + sa.client_email;
+                        statusEl.textContent = '設定済 (文節・単語 Cloud TTS有効): ' + sa.client_email;
                         statusEl.className = 'text-[10px] font-mono text-emerald-600 dark:text-emerald-400 truncate font-bold';
                     }
                 }
@@ -1514,6 +1517,7 @@
                     window.liveTtsEngine.resetAuthCache();
                 }
                 updateServiceAccountStatusUI();
+                updateLiveRotationStatusUI();
                 showToast('サービスアカウントを設定しました: ' + parsed.client_email, 'info');
             } catch (err) {
                 showToast('JSON読み込みエラー: ' + err.message, 'error');
@@ -1529,6 +1533,7 @@
             var testEl = document.getElementById('saTestResultText');
             if (testEl) testEl.classList.add('hidden');
             updateServiceAccountStatusUI();
+            updateLiveRotationStatusUI();
             showToast('サービスアカウントJSONを削除しました', 'info');
         }
 
@@ -1571,15 +1576,17 @@
                     throw new Error(msg);
                 }
                 if (testEl) {
-                    testEl.textContent = '✅ Cloud TTS 接続成功！未キャッシュの単語タップで Cloud TTS が使用されます。';
+                    testEl.textContent = '✅ Cloud TTS 接続成功！未キャッシュの文節・単語のすべてで Cloud TTS が使用されます。';
                     testEl.className = 'text-[10px] font-bold leading-snug p-1.5 rounded bg-emerald-50 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300';
                 }
                 updateServiceAccountStatusUI();
+                updateLiveRotationStatusUI();
             } catch (err) {
                 if (window.liveTtsEngine) {
                     window.liveTtsEngine.cloudTtsAvailable = false;
                 }
                 updateServiceAccountStatusUI();
+                updateLiveRotationStatusUI();
                 if (testEl) {
                     testEl.textContent = '❌ 接続エラー: ' + err.message;
                     testEl.className = 'text-[10px] font-bold leading-snug p-1.5 rounded bg-rose-50 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300 break-all';
@@ -2858,6 +2865,7 @@
             if (window.liveTtsEngine) {
                 window.liveTtsEngine.resetAuthCache();
             }
+            updateLiveRotationStatusUI();
             closeModal('apiKeyModal');
             showToast('設定を保存しました', 'info');
         }
