@@ -362,11 +362,21 @@
             </div>
 
             <div class="space-y-1 pt-1 border-t border-slate-100 dark:border-slate-700">
-                <label class="block text-[11px] font-bold text-slate-700 dark:text-slate-200">
-                    2. Cloud Text-to-Speech API Key <span class="text-emerald-600 font-normal">（単語発音専用・任意）</span>
-                </label>
-                <p class="text-[10px] text-slate-400 leading-tight">Google Cloud Console で「Cloud Text-to-Speech API」を有効化したキーを設定すると単語が超高速発音されます（未設定時はGeminiで代用）</p>
-                <input type="password" id="cloudTtsKeyInput" placeholder="AIza...（未入力でも動作します）" class="w-full px-3 py-2 rounded border border-slate-300 dark:border-slate-600 text-xs dark:bg-slate-900 font-mono text-slate-800 dark:text-slate-100 focus:outline-none focus:border-emerald-500">
+                <div class="flex items-center justify-between">
+                    <label class="block text-[11px] font-bold text-slate-700 dark:text-slate-200">
+                        2. Google Cloud サービスアカウント JSON <span class="text-emerald-600 font-normal">（単語発音専用）</span>
+                    </label>
+                    <button type="button" onclick="clearServiceAccountJson()" class="text-[10px] text-rose-500 hover:underline font-bold">削除</button>
+                </div>
+                <p class="text-[10px] text-slate-400 leading-tight">ブラウザ内のWeb Crypto APIで安全にOAuth2トークンを生成し、Cloud Text-to-Speech APIを直接呼び出します（外部サーバー送信なし）。</p>
+                <div class="flex items-center gap-1.5 pt-0.5">
+                    <label class="flex-1 py-1.5 px-2.5 bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/40 dark:hover:bg-emerald-900/50 text-emerald-800 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 rounded text-[11px] font-bold cursor-pointer transition flex items-center justify-center gap-1.5">
+                        <i class="fa-solid fa-file-shield"></i>
+                        <span id="saJsonFileLabel">JSONキーファイルを選択...</span>
+                        <input type="file" id="saJsonFileInput" accept=".json,application/json" onchange="handleServiceAccountJsonUpload(event)" class="hidden">
+                    </label>
+                </div>
+                <p id="saAccountStatusText" class="text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate">未設定（Gemini TTSで代用）</p>
             </div>
 
             <div class="flex justify-end gap-2 pt-1">
@@ -607,11 +617,113 @@
                 this.activeAbortController = null;
                 this.cloudTtsAvailable = true;
 
+                // OAuth2 Service Account Token Cache (In-Memory Only)
+                this.cachedCryptoKey = null;
+                this.cachedKeyClientEmail = '';
+                this.oauthAccessToken = null;
+                this.oauthTokenExpiresAt = 0;
+
                 this.activeUi = {
                     type: null,      // 'block' | 'word'
                     blockId: null,
                     wordEl: null
                 };
+            }
+
+            resetAuthCache() {
+                this.cloudTtsAvailable = true;
+                this.cachedCryptoKey = null;
+                this.cachedKeyClientEmail = '';
+                this.oauthAccessToken = null;
+                this.oauthTokenExpiresAt = 0;
+            }
+
+            // PEM秘密鍵を Web Crypto API (RSASSA-PKCS1-v1_5 / SHA-256) の非抽出CryptoKeyへ変換
+            async importServiceAccountPrivateKey(pemKey, clientEmail) {
+                if (this.cachedCryptoKey && this.cachedKeyClientEmail === clientEmail) {
+                    return this.cachedCryptoKey;
+                }
+                var cleanPem = String(pemKey || '')
+                    .replace(/-----BEGIN PRIVATE KEY-----/g, '')
+                    .replace(/-----END PRIVATE KEY-----/g, '')
+                    .replace(/\\n/g, '')
+                    .replace(/\s+/g, '');
+                var binaryDer = base64ToArrayBuffer(cleanPem);
+                var cryptoKey = await window.crypto.subtle.importKey(
+                    'pkcs8',
+                    binaryDer,
+                    { name: 'RSASSA-PKCS1-v1_5', hash: { name: 'SHA-256' } },
+                    false, // extractable: false（メモリからの秘密鍵再抽出を禁止）
+                    ['sign']
+                );
+                this.cachedCryptoKey = cryptoKey;
+                this.cachedKeyClientEmail = clientEmail;
+                return cryptoKey;
+            }
+
+            // Base64URL エンコードヘルパー
+            toBase64Url(input) {
+                var bytes = (typeof input === 'string')
+                    ? new TextEncoder().encode(input)
+                    : new Uint8Array(input);
+                var bin = '';
+                for (var i = 0; i < bytes.length; i++) {
+                    bin += String.fromCharCode(bytes[i]);
+                }
+                return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+            }
+
+            // サービスアカウントJSONから OAuth2 アクセストークンを生成・キャッシュ（有効期限1時間）
+            async getCloudTtsOAuthToken(saJson) {
+                var nowSec = Math.floor(Date.now() / 1000);
+                if (this.oauthAccessToken && nowSec < (this.oauthTokenExpiresAt - 120)) {
+                    return this.oauthAccessToken;
+                }
+
+                if (!saJson || !saJson.client_email || !saJson.private_key) {
+                    throw new Error('サービスアカウントJSONの形式が不正です');
+                }
+
+                var tokenUri = saJson.token_uri || 'https://oauth2.googleapis.com/token';
+                var header = { alg: 'RS256', typ: 'JWT' };
+                var claimSet = {
+                    iss: saJson.client_email,
+                    scope: 'https://www.googleapis.com/auth/cloud-platform',
+                    aud: tokenUri,
+                    iat: nowSec,
+                    exp: nowSec + 3600
+                };
+
+                var unsignedJwt = this.toBase64Url(JSON.stringify(header)) + '.' + this.toBase64Url(JSON.stringify(claimSet));
+                var cryptoKey = await this.importServiceAccountPrivateKey(saJson.private_key, saJson.client_email);
+                var signatureBuf = await window.crypto.subtle.sign(
+                    'RSASSA-PKCS1-v1_5',
+                    cryptoKey,
+                    new TextEncoder().encode(unsignedJwt)
+                );
+                var signedJwt = unsignedJwt + '.' + this.toBase64Url(signatureBuf);
+
+                var tokenRes = await fetch(tokenUri, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                    body: 'grant_type=' + encodeURIComponent('urn:ietf:params:oauth:grant-type:jwt-bearer') + '&assertion=' + encodeURIComponent(signedJwt)
+                });
+
+                if (!tokenRes.ok) {
+                    var errDetail = await tokenRes.text();
+                    var authErr = new Error('OAuth2 トークン取得失敗 (HTTP ' + tokenRes.status + '): ' + errDetail);
+                    authErr.status = tokenRes.status;
+                    throw authErr;
+                }
+
+                var tokenData = await tokenRes.json();
+                if (!tokenData.access_token) {
+                    throw new Error('OAuth2 access_token が応答に含まれていません');
+                }
+
+                this.oauthAccessToken = tokenData.access_token;
+                this.oauthTokenExpiresAt = nowSec + (tokenData.expires_in || 3600);
+                return this.oauthAccessToken;
             }
 
             // L1 LRU メモリキャッシュ取得（参照された要素を最新位置へ移動）
@@ -735,12 +847,14 @@
                 source.start(0);
             }
 
-            // 単語専用：Google Cloud Text-to-Speech API（超高速・履歴蓄積なし・文字数課金のみ）
-            async speakWordViaCloudTts(cloudApiKey, wordText, cacheKey, reqId) {
-                var cleanKey = String(cloudApiKey || '').trim();
+            // 単語専用：Google Cloud Text-to-Speech API（OAuth2 Bearer認証・超高速・文字数課金のみ）
+            async speakWordViaCloudTts(saJson, wordText, cacheKey, reqId) {
                 var abortCtrl = new AbortController();
                 this.activeAbortController = abortCtrl;
-                var url = 'https://texttospeech.googleapis.com/v1/text:synthesize?key=' + encodeURIComponent(cleanKey);
+                var accessToken = await this.getCloudTtsOAuthToken(saJson);
+                if (reqId !== this.currentRequestId) return;
+
+                var url = 'https://texttospeech.googleapis.com/v1/text:synthesize';
                 var lastErr = null;
 
                 for (var i = 0; i < CLOUD_TTS_WORD_VOICES.length; i++) {
@@ -762,7 +876,10 @@
                     try {
                         var res = await fetch(url, {
                             method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
+                            headers: {
+                                'Content-Type': 'application/json',
+                                'Authorization': 'Bearer ' + accessToken
+                            },
                             body: JSON.stringify(payload),
                             signal: abortCtrl.signal
                         });
@@ -795,8 +912,8 @@
                         return;
                     } catch (err) {
                         if (err && err.name === 'AbortError') throw err;
-                        // 認証・権限エラー（400/401/403）の場合は以降のボイス試行と次回以降のCloud TTS試行を即時スキップ
-                        if (err && (err.status === 400 || err.status === 401 || err.status === 403)) {
+                        // 認証・権限エラー（401/403）の場合は以降のボイス試行と次回以降のCloud TTS試行を即時スキップ
+                        if (err && (err.status === 401 || err.status === 403)) {
                             this.cloudTtsAvailable = false;
                             throw err;
                         }
@@ -1114,8 +1231,8 @@
 
                 // 3. L3 未キャッシュ時の音声合成
                 var apiKey = getApiKey();
-                var cloudKey = getCloudTtsApiKey();
-                var useCloudTts = isWord && this.cloudTtsAvailable && Boolean(cloudKey);
+                var saJson = getServiceAccountJson();
+                var useCloudTts = isWord && this.cloudTtsAvailable && Boolean(saJson);
 
                 if (!useCloudTts && !apiKey) {
                     this.stopPlayback();
@@ -1131,10 +1248,10 @@
                 try {
                     this.ensureAudioContext();
                     if (isWord) {
-                        // 2つ目の入力欄（Cloud TTS API Key）が設定されている場合のみ Cloud TTS を呼び出す
+                        // サービスアカウントJSONが設定されている場合は OAuth2 + Cloud TTS で超高速発音
                         if (useCloudTts) {
                             try {
-                                await this.speakWordViaCloudTts(cloudKey, speechText, cacheKey, reqId);
+                                await this.speakWordViaCloudTts(saJson, speechText, cacheKey, reqId);
                                 return;
                             } catch (cloudErr) {
                                 if (cloudErr && cloudErr.name === 'AbortError') throw cloudErr;
@@ -1332,9 +1449,73 @@
             return String(key).trim().replace(/^["']|["']$/g, '');
         }
 
-        function getCloudTtsApiKey() {
-            var key = localStorage.getItem('suarateks_cloud_tts_key') || '';
-            return String(key).trim().replace(/^["']|["']$/g, '');
+        function getServiceAccountJson() {
+            try {
+                var raw = localStorage.getItem('suarateks_gcp_sa_json');
+                if (!raw) return null;
+                var parsed = JSON.parse(raw);
+                if (parsed && parsed.client_email && parsed.private_key) {
+                    return parsed;
+                }
+            } catch (e) {}
+            return null;
+        }
+
+        function updateServiceAccountStatusUI() {
+            var sa = getServiceAccountJson();
+            var statusEl = document.getElementById('saAccountStatusText');
+            var labelEl = document.getElementById('saJsonFileLabel');
+            if (sa) {
+                if (statusEl) {
+                    statusEl.textContent = '設定済: ' + sa.client_email;
+                    statusEl.className = 'text-[10px] font-mono text-emerald-600 dark:text-emerald-400 truncate font-bold';
+                }
+                if (labelEl) labelEl.textContent = 'JSONキーを変更する...';
+            } else {
+                if (statusEl) {
+                    statusEl.textContent = '未設定（Gemini TTSで代用）';
+                    statusEl.className = 'text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate';
+                }
+                if (labelEl) labelEl.textContent = 'JSONキーファイルを選択...';
+            }
+        }
+
+        async function handleServiceAccountJsonUpload(event) {
+            var file = event.target.files && event.target.files[0];
+            if (!file) return;
+            try {
+                var text = await file.text();
+                var parsed = JSON.parse(text);
+                if (parsed.type !== 'service_account' || !parsed.client_email || !parsed.private_key) {
+                    throw new Error('有効なGoogle CloudサービスアカウントJSONではありません');
+                }
+                // 認証に必要な最小フィールドのみを抽出して保存
+                var minimalSa = {
+                    type: 'service_account',
+                    project_id: parsed.project_id || '',
+                    client_email: parsed.client_email,
+                    private_key: parsed.private_key,
+                    token_uri: parsed.token_uri || 'https://oauth2.googleapis.com/token'
+                };
+                localStorage.setItem('suarateks_gcp_sa_json', JSON.stringify(minimalSa));
+                if (window.liveTtsEngine) {
+                    window.liveTtsEngine.resetAuthCache();
+                }
+                updateServiceAccountStatusUI();
+                showToast('サービスアカウントを設定しました: ' + parsed.client_email, 'info');
+            } catch (err) {
+                showToast('JSON読み込みエラー: ' + err.message, 'error');
+            }
+            event.target.value = '';
+        }
+
+        function clearServiceAccountJson() {
+            localStorage.removeItem('suarateks_gcp_sa_json');
+            if (window.liveTtsEngine) {
+                window.liveTtsEngine.resetAuthCache();
+            }
+            updateServiceAccountStatusUI();
+            showToast('サービスアカウントJSONを削除しました', 'info');
         }
 
         function safeParseTruncatedJson(jsonString) {
@@ -2584,8 +2765,7 @@
             if (modalId === 'apiKeyModal') {
                 var input = document.getElementById('apiKeyInput');
                 if (input) input.value = getApiKey();
-                var cloudInput = document.getElementById('cloudTtsKeyInput');
-                if (cloudInput) cloudInput.value = getCloudTtsApiKey();
+                updateServiceAccountStatusUI();
                 var notice = document.getElementById('apiKeyNotice');
                 if (notice) {
                     if (showNotice) notice.classList.remove('hidden');
@@ -2606,18 +2786,11 @@
             var key = String(input.value || '').trim().replace(/^["']|["']$/g, '');
             localStorage.setItem('suarateks_gemini_key', key);
 
-            var cloudInput = document.getElementById('cloudTtsKeyInput');
-            if (cloudInput) {
-                var cloudKey = String(cloudInput.value || '').trim().replace(/^["']|["']$/g, '');
-                localStorage.setItem('suarateks_cloud_tts_key', cloudKey);
-            }
-
-            // 新しいAPI Key設定時にCloud TTSの可用性フラグをリセット
             if (window.liveTtsEngine) {
-                window.liveTtsEngine.cloudTtsAvailable = true;
+                window.liveTtsEngine.resetAuthCache();
             }
             closeModal('apiKeyModal');
-            showToast('API Key を保存しました', 'info');
+            showToast('設定を保存しました', 'info');
         }
 
         function showToast(message, type) {
