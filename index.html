@@ -916,9 +916,10 @@
                         return;
                     } catch (err) {
                         if (err && err.name === 'AbortError') throw err;
-                        // 認証・権限エラー（401/403）の場合は以降のボイス試行と次回以降のCloud TTS試行を即時スキップ
-                        if (err && (err.status === 401 || err.status === 403)) {
+                        // 認証・権限・API未有効化エラー（400/401/403/404）の場合は以降のボイス試行と次回以降のCloud TTS試行を即時スキップ
+                        if (err && (err.status === 400 || err.status === 401 || err.status === 403 || err.status === 404)) {
                             this.cloudTtsAvailable = false;
+                            updateServiceAccountStatusUI();
                             throw err;
                         }
                         lastErr = err;
@@ -1470,10 +1471,16 @@
             var sa = getServiceAccountJson();
             var statusEl = document.getElementById('saAccountStatusText');
             var labelEl = document.getElementById('saJsonFileLabel');
+            var isDisabledByError = window.liveTtsEngine && window.liveTtsEngine.cloudTtsAvailable === false;
             if (sa) {
                 if (statusEl) {
-                    statusEl.textContent = '設定済: ' + sa.client_email;
-                    statusEl.className = 'text-[10px] font-mono text-emerald-600 dark:text-emerald-400 truncate font-bold';
+                    if (isDisabledByError) {
+                        statusEl.textContent = 'フォールバック中（APIエラー検知）: ' + sa.client_email;
+                        statusEl.className = 'text-[10px] font-mono text-amber-600 dark:text-amber-400 truncate font-bold';
+                    } else {
+                        statusEl.textContent = '設定済 (Cloud TTS有効): ' + sa.client_email;
+                        statusEl.className = 'text-[10px] font-mono text-emerald-600 dark:text-emerald-400 truncate font-bold';
+                    }
                 }
                 if (labelEl) labelEl.textContent = 'JSONキーを変更する...';
             } else {
@@ -1567,7 +1574,12 @@
                     testEl.textContent = '✅ Cloud TTS 接続成功！未キャッシュの単語タップで Cloud TTS が使用されます。';
                     testEl.className = 'text-[10px] font-bold leading-snug p-1.5 rounded bg-emerald-50 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300';
                 }
+                updateServiceAccountStatusUI();
             } catch (err) {
+                if (window.liveTtsEngine) {
+                    window.liveTtsEngine.cloudTtsAvailable = false;
+                }
+                updateServiceAccountStatusUI();
                 if (testEl) {
                     testEl.textContent = '❌ 接続エラー: ' + err.message;
                     testEl.className = 'text-[10px] font-bold leading-snug p-1.5 rounded bg-rose-50 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300 break-all';
