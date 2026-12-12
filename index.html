@@ -647,17 +647,17 @@
                 return this.audioCtx;
             }
 
-            updateWsBadge(status) {
+            updateWsBadge(status, engineLabel) {
                 var dot = document.getElementById('liveWsDot');
                 var label = document.getElementById('liveWsLabel');
                 if (!dot || !label) return;
 
                 if (status === 'streaming') {
                     dot.className = 'w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse';
-                    label.textContent = 'TTS Streaming';
+                    label.textContent = engineLabel || 'TTS Streaming';
                 } else if (status === 'connecting') {
                     dot.className = 'w-1.5 h-1.5 rounded-full bg-amber-500 animate-ping';
-                    label.textContent = 'Connecting...';
+                    label.textContent = engineLabel ? ('Connecting (' + engineLabel + ')...') : 'Connecting...';
                 } else {
                     dot.className = 'w-1.5 h-1.5 rounded-full bg-slate-400';
                     label.textContent = 'TTS Standby';
@@ -705,11 +705,11 @@
                 return str;
             }
 
-            playAudioBufferDirect(audioBuffer, reqId) {
+            playAudioBufferDirect(audioBuffer, reqId, engineLabel) {
                 if (reqId !== this.currentRequestId) return;
                 var ctx = this.ensureAudioContext();
 
-                this.updateWsBadge('streaming');
+                this.updateWsBadge('streaming', engineLabel || 'TTS Cache');
                 if (this.activeUi.type === 'block' && this.activeUi.blockId) {
                     updateBlockToggleUI(this.activeUi.blockId, 'playing');
                 }
@@ -789,7 +789,7 @@
                         if (reqId !== this.currentRequestId) return;
 
                         this.setMemoryCache(cacheKey, decodedBuf);
-                        this.playAudioBufferDirect(decodedBuf, reqId);
+                        this.playAudioBufferDirect(decodedBuf, reqId, 'Cloud TTS');
 
                         await dbPutTtsCache(cacheKey, wavBlob, true);
                         return;
@@ -807,12 +807,12 @@
                 throw lastErr || new Error('Google Cloud TTS での単語音声生成に失敗しました');
             }
 
-            enqueuePcm16Chunk(pcm16, sampleRate, reqId, isFirstChunk) {
+            enqueuePcm16Chunk(pcm16, sampleRate, reqId, isFirstChunk, engineLabel) {
                 if (reqId !== this.currentRequestId) return null;
                 var ctx = this.ensureAudioContext();
 
                 if (isFirstChunk) {
-                    this.updateWsBadge('streaming');
+                    this.updateWsBadge('streaming', engineLabel || 'Gemini TTS');
                     if (this.activeUi.type === 'block' && this.activeUi.blockId) {
                         updateBlockToggleUI(this.activeUi.blockId, 'playing');
                     }
@@ -937,7 +937,7 @@
                                                     var pcm16 = new Int16Array(pcmBuf);
                                                     if (pcm16.length > 0) {
                                                         pcmChunks.push(pcm16);
-                                                        lastSource = this.enqueuePcm16Chunk(pcm16, sampleRate, reqId, isFirstChunk);
+                                                        lastSource = this.enqueuePcm16Chunk(pcm16, sampleRate, reqId, isFirstChunk, 'Gemini TTS');
                                                         isFirstChunk = false;
                                                     }
                                                 }
@@ -963,7 +963,7 @@
                                                     var tPcm16 = new Int16Array(tBuf);
                                                     if (tPcm16.length > 0) {
                                                         pcmChunks.push(tPcm16);
-                                                        lastSource = this.enqueuePcm16Chunk(tPcm16, sampleRate, reqId, isFirstChunk);
+                                                        lastSource = this.enqueuePcm16Chunk(tPcm16, sampleRate, reqId, isFirstChunk, 'Gemini TTS');
                                                         isFirstChunk = false;
                                                     }
                                                 }
@@ -1049,7 +1049,7 @@
                             }
 
                             this.setMemoryCache(cacheKey, directBuffer);
-                            this.playAudioBufferDirect(directBuffer, reqId);
+                            this.playAudioBufferDirect(directBuffer, reqId, 'Gemini TTS');
 
                             var wavBlob2 = pcmToWav(pcm16_2, sampleRate2);
                             await dbPutTtsCache(cacheKey, wavBlob2, isWord);
@@ -1091,7 +1091,7 @@
                 // 1. L1 LRU Memory AudioBuffer Cache (0ms / API課金なし)
                 var cachedBuf = this.getMemoryCache(cacheKey);
                 if (cachedBuf) {
-                    this.playAudioBufferDirect(cachedBuf, reqId);
+                    this.playAudioBufferDirect(cachedBuf, reqId, 'TTS Cache');
                     return;
                 }
 
@@ -1107,36 +1107,42 @@
                         if (reqId !== this.currentRequestId) return;
 
                         this.setMemoryCache(cacheKey, decodedBuf);
-                        this.playAudioBufferDirect(decodedBuf, reqId);
+                        this.playAudioBufferDirect(decodedBuf, reqId, 'TTS Cache');
                         return;
                     } catch (decodeErr) {}
                 }
 
                 // 3. L3 未キャッシュ時の音声合成
                 var apiKey = getApiKey();
-                if (!apiKey) {
+                var cloudKey = getCloudTtsApiKey();
+                var useCloudTts = isWord && this.cloudTtsAvailable && Boolean(cloudKey);
+
+                if (!useCloudTts && !apiKey) {
                     this.stopPlayback();
                     openModal('apiKeyModal');
                     showToast('Gemini API Keyを設定してください', 'error');
                     return;
                 }
 
-                this.updateWsBadge('connecting');
+                this.updateWsBadge('connecting', useCloudTts ? 'Cloud TTS' : 'Gemini TTS');
                 if (blockId) updateBlockToggleUI(blockId, 'loading');
                 if (wordEl) wordEl.classList.add('word-loading');
 
                 try {
                     this.ensureAudioContext();
                     if (isWord) {
-                        // 専用の Cloud TTS API Key が設定されている場合は最優先で使用（未設定なら Gemini API Key を試行）
-                        var cloudKey = getCloudTtsApiKey() || apiKey;
-                        if (this.cloudTtsAvailable && cloudKey) {
+                        // 2つ目の入力欄（Cloud TTS API Key）が設定されている場合のみ Cloud TTS を呼び出す
+                        if (useCloudTts) {
                             try {
                                 await this.speakWordViaCloudTts(cloudKey, speechText, cacheKey, reqId);
                                 return;
                             } catch (cloudErr) {
                                 if (cloudErr && cloudErr.name === 'AbortError') throw cloudErr;
                                 console.warn('[CloudTTS Word Fallback to Gemini]', cloudErr.message);
+                                if (!apiKey) {
+                                    throw cloudErr;
+                                }
+                                this.updateWsBadge('connecting', 'Gemini TTS');
                             }
                         }
                         await this.speakViaRestStreaming(apiKey, speechText, cacheKey, true, reqId);
