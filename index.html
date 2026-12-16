@@ -100,6 +100,9 @@
                 <span id="liveWsLabel">TTS Standby</span>
             </span>
             <span id="activeSessionBadge" class="hidden text-[9px] bg-blue-50 text-blue-700 dark:bg-blue-950 dark:text-blue-300 px-2 py-0.5 rounded-full font-extrabold border border-blue-200/50 truncate max-w-[120px] sm:max-w-[180px]"></span>
+            <button onclick="reloadWebApp()" class="px-2 py-1 bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-700 dark:text-slate-200 rounded-lg text-xs font-bold transition flex items-center justify-center shrink-0" title="ページを再読み込み">
+                <i class="fa-solid fa-rotate-right text-[11px]"></i>
+            </button>
             <button onclick="toggleDarkMode()" class="px-2 py-1 bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-700 dark:text-amber-300 rounded-lg text-xs font-bold transition flex items-center justify-center shrink-0" title="ライト / ダークモード切替">
                 <i class="themeToggleIcon fa-solid fa-moon text-[11px]"></i>
             </button>
@@ -753,12 +756,12 @@
             }
 
             ensureAudioContext() {
-                if (!this.audioCtx) {
+                if (!this.audioCtx || this.audioCtx.state === 'closed') {
                     var AudioCtxClass = window.AudioContext || window.webkitAudioContext;
                     this.audioCtx = new AudioCtxClass({ sampleRate: 24000 });
                 }
                 if (this.audioCtx.state === 'suspended') {
-                    this.audioCtx.resume();
+                    this.audioCtx.resume().catch(function() {});
                 }
                 return this.audioCtx;
             }
@@ -850,6 +853,7 @@
                 };
                 source.start(0);
             }
+
             // 文節・単語共通：Google Cloud Text-to-Speech API（OAuth2 Bearer認証・超高速・文字数課金のみ）
             async speakViaCloudTts(saJson, targetText, cacheKey, isWord, reqId) {
                 var abortCtrl = new AbortController();
@@ -1709,7 +1713,7 @@
 
             await window.apiRateTracker.guardRateLimit();
 
-            var modelName = 'gemini-2.5-flash';
+            var modelName = 'gemini-3.5-flash-lite';
             var url = 'https://generativelanguage.googleapis.com/v1beta/models/' + modelName + ':generateContent?key=' + encodeURIComponent(cleanKey);
 
             if (!payload.generationConfig) {
@@ -2944,6 +2948,30 @@
                 });
             }
         }
+
+        // ---------- Page Reload & AudioContext Recovery ----------
+        function reloadWebApp() {
+            if (window.liveTtsEngine) {
+                window.liveTtsEngine.stopPlayback();
+            }
+            window.location.reload();
+        }
+
+        function resumeAudioContextOnReturn() {
+            try {
+                if (window.liveTtsEngine && window.liveTtsEngine.audioCtx && window.liveTtsEngine.audioCtx.state === 'suspended') {
+                    window.liveTtsEngine.audioCtx.resume().catch(function() {});
+                }
+                updateTtsCacheCountUI();
+            } catch (e) {}
+        }
+
+        window.addEventListener('pageshow', resumeAudioContextOnReturn);
+        document.addEventListener('visibilitychange', function() {
+            if (document.visibilityState === 'visible') {
+                resumeAudioContextOnReturn();
+            }
+        });
 
         // ---------- App Initialization ----------
         window.addEventListener('DOMContentLoaded', async function() {
