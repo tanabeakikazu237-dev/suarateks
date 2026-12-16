@@ -1713,7 +1713,7 @@
 
             await window.apiRateTracker.guardRateLimit();
 
-            var modelName = 'gemini-3.5-flash-lite';
+            var modelName = 'gemini-3.8-flash';
             var url = 'https://generativelanguage.googleapis.com/v1beta/models/' + modelName + ':generateContent?key=' + encodeURIComponent(cleanKey);
 
             if (!payload.generationConfig) {
