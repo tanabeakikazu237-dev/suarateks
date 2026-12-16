@@ -1717,7 +1717,7 @@
             var url = 'https://generativelanguage.googleapis.com/v1beta/models/' + modelName + ':generateContent?key=' + encodeURIComponent(cleanKey);
 
             if (!payload.generationConfig) {
-                payload.generationConfig = { temperature: 0.1, maxOutputTokens: 8192 };
+                payload.generationConfig = { temperature: 0.1, maxOutputTokens: 65536 };
             }
 
             var response = null;
@@ -1837,6 +1837,61 @@
             return texts;
         }
 
+        // Whisperテキストのボリュームを事前計算し、出力上限を超えない安全なチャンク配列へ自動分割するヘルパー
+        function splitWhisperTextIntoOptimalChunks(rawText, segments) {
+            var MAX_CHARS_PER_CHUNK = 2200; // 1チャンクあたりの安全上限文字数（日イ対訳JSONが余裕をもって収まるサイズ）
+            var chunks = [];
+
+            // 1. Whisperのsegments配列がある場合は、セグメント境界を尊重してボリューム計算・分割
+            if (Array.isArray(segments) && segments.length > 0) {
+                var currentBuf = '';
+                for (var i = 0; i < segments.length; i++) {
+                    var segText = String(segments[i].text || '').trim();
+                    if (!segText) continue;
+                    if (currentBuf.length > 0 && (currentBuf.length + segText.length + 1) > MAX_CHARS_PER_CHUNK) {
+                        chunks.push(currentBuf.trim());
+                        currentBuf = segText;
+                    } else {
+                        currentBuf += (currentBuf ? ' ' : '') + segText;
+                    }
+                }
+                if (currentBuf.trim()) chunks.push(currentBuf.trim());
+                if (chunks.length > 0) return chunks;
+            }
+
+            // 2. プレーンテキストの場合は句点（. ! ?）または単語境界で安全サイズに分割
+            var sentences = String(rawText || '').match(/[^.!?]+[.!?]*\s*/g) || [String(rawText || '')];
+            var buf = '';
+            for (var j = 0; j < sentences.length; j++) {
+                var part = sentences[j];
+                if (part.length > MAX_CHARS_PER_CHUNK) {
+                    if (buf.trim()) {
+                        chunks.push(buf.trim());
+                        buf = '';
+                    }
+                    // 極端に長い句点なしテキストは空白境界で分割
+                    var words = part.split(/\s+/);
+                    var wordBuf = '';
+                    for (var w = 0; w < words.length; w++) {
+                        if (wordBuf.length > 0 && (wordBuf.length + words[w].length + 1) > MAX_CHARS_PER_CHUNK) {
+                            chunks.push(wordBuf.trim());
+                            wordBuf = words[w];
+                        } else {
+                            wordBuf += (wordBuf ? ' ' : '') + words[w];
+                        }
+                    }
+                    if (wordBuf.trim()) chunks.push(wordBuf.trim());
+                } else if (buf.length > 0 && (buf.length + part.length) > MAX_CHARS_PER_CHUNK) {
+                    chunks.push(buf.trim());
+                    buf = part;
+                } else {
+                    buf += part;
+                }
+            }
+            if (buf.trim()) chunks.push(buf.trim());
+            return chunks;
+        }
+
         window.handleWhisperJsonChange = async function(event) {
             var files = event.target.files ? Array.from(event.target.files) : [];
             if (files.length === 0) return;
@@ -1883,10 +1938,11 @@
                     }
 
                     var rawText = '';
+                    var rawSegments = (parsedJson.segments && Array.isArray(parsedJson.segments)) ? parsedJson.segments : null;
                     if (parsedJson.text && typeof parsedJson.text === 'string') {
                         rawText = parsedJson.text;
-                    } else if (parsedJson.segments && Array.isArray(parsedJson.segments)) {
-                        rawText = parsedJson.segments.map(function(s) { return s.text || ''; }).join(' ');
+                    } else if (rawSegments) {
+                        rawText = rawSegments.map(function(s) { return s.text || ''; }).join(' ');
                     } else {
                         rawText = extractAllTextValues(parsedJson).join(' ');
                     }
@@ -1896,45 +1952,62 @@
                     var cleanFileName = formatOutputFileName(file.name);
                     resetActiveSessionState(cleanFileName);
 
-                    if (progressLabel) progressLabel.innerHTML = '<i class="fa-solid fa-align-left text-amber-500"></i> <span>意味のまとまりに分割・翻訳中...</span>';
-                    if (progressBar) progressBar.style.width = '20%';
-                    if (progressPercent) progressPercent.textContent = '20%';
+                    // ボリュームを事前計算して最適なチャンク配列へ自動分割
+                    var textChunks = splitWhisperTextIntoOptimalChunks(rawText, rawSegments);
+                    var chunkedBlocks = [];
 
-                    var chunkingPrompt = 'You are an expert Indonesian-Japanese translator and linguist.\n' +
-                                         'I have a raw Indonesian transcript from an ASR tool (like Whisper). It might lack proper punctuation or sentence boundaries.\n' +
-                                         'Please reconstruct the text into meaningful sentence blocks (or logical chunks based on context) and provide the corresponding Japanese translation for each block.\n\n' +
-                                         'Input Text:\n' + rawText;
-                    
-                    var payload = {
-                        contents: [{ parts: [{ text: chunkingPrompt }] }],
-                        generationConfig: {
-                            responseMimeType: "application/json",
-                            responseSchema: {
-                                type: "OBJECT",
-                                properties: {
-                                    blocks: {
-                                        type: "ARRAY",
-                                        items: {
-                                            type: "OBJECT",
-                                            properties: {
-                                                indonesian: { type: "STRING" },
-                                                japanese: { type: "STRING" }
-                                            },
-                                            required: ["indonesian", "japanese"]
-                                        }
-                                    }
-                                },
-                                required: ["blocks"]
-                            },
-                            maxOutputTokens: 8192
+                    for (var tcIdx = 0; tcIdx < textChunks.length; tcIdx++) {
+                        var subPct = Math.floor(10 + ((tcIdx / textChunks.length) * 20));
+                        if (progressLabel) {
+                            progressLabel.innerHTML = '<i class="fa-solid fa-align-left text-amber-500"></i> <span class="truncate">意味のまとまりに分割・翻訳中 (' + (tcIdx + 1) + '/' + textChunks.length + ')...</span>';
                         }
-                    };
+                        if (progressBar) progressBar.style.width = subPct + '%';
+                        if (progressPercent) progressPercent.textContent = subPct + '%';
 
-                    var resData = await fetchGeminiApi(apiKey, payload);
-                    var resultText = extractGeminiText(resData);
-                    var parsedRes = safeParseTruncatedJson(resultText);
+                        var chunkingPrompt = 'You are an expert Indonesian-Japanese translator and linguist.\n' +
+                                             'I have a raw Indonesian transcript from an ASR tool (like Whisper). It might lack proper punctuation or sentence boundaries.\n' +
+                                             'Please reconstruct EVERY SINGLE PART of the input text into meaningful sentence blocks (or logical chunks based on context) WITHOUT skipping or summarizing any content, and provide the corresponding Japanese translation for each block.\n\n' +
+                                             'Input Text:\n' + textChunks[tcIdx];
+                        
+                        var payload = {
+                            contents: [{ parts: [{ text: chunkingPrompt }] }],
+                            generationConfig: {
+                                responseMimeType: "application/json",
+                                responseSchema: {
+                                    type: "OBJECT",
+                                    properties: {
+                                        blocks: {
+                                            type: "ARRAY",
+                                            items: {
+                                                type: "OBJECT",
+                                                properties: {
+                                                    indonesian: { type: "STRING" },
+                                                    japanese: { type: "STRING" }
+                                                },
+                                                required: ["indonesian", "japanese"]
+                                            }
+                                        }
+                                    },
+                                    required: ["blocks"]
+                                },
+                                maxOutputTokens: 65536,
+                                thinkingConfig: { thinkingBudget: 512 }
+                            }
+                        };
 
-                    var chunkedBlocks = parsedRes.blocks || [];
+                        var resData = await fetchGeminiApi(apiKey, payload);
+                        var resultText = extractGeminiText(resData);
+                        var parsedRes = safeParseTruncatedJson(resultText);
+
+                        if (parsedRes.blocks && Array.isArray(parsedRes.blocks)) {
+                            chunkedBlocks = chunkedBlocks.concat(parsedRes.blocks);
+                        }
+
+                        if (tcIdx < textChunks.length - 1) {
+                            await sleep(500);
+                        }
+                    }
+
                     if (!Array.isArray(chunkedBlocks) || chunkedBlocks.length === 0) throw new Error('テキストの分割・再構築に失敗しました');
 
                     var formattedBlocks = chunkedBlocks.map(function(b, idx) {
@@ -2095,7 +2168,8 @@
                             },
                             required: ["grammar", "vocab"]
                         },
-                        maxOutputTokens: 8192 
+                        maxOutputTokens: 65536,
+                        thinkingConfig: { thinkingBudget: 1024 }
                     }
                 };
 
